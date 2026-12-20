@@ -1,0 +1,267 @@
+export const SELECTORS = {
+  // OAuth Login Form
+  cookieButtons: [
+    'button:has-text("Accept all")',
+    'button:has-text("Reject non-essential")',
+    'button:has-text("Accept")',
+    'button:has-text("Chấp nhận")',
+    'button:has-text("Đồng ý")'
+  ],
+  emailInputs: [
+    'input[name="email"]',
+    'input[type="email"]',
+    'input[name="username"]',
+    'input[id*="email" i]',
+    'input[placeholder*="email" i]',
+    'input[autocomplete="username"]',
+    'input:not([type="hidden"]):not([type="password"])'
+  ],
+  emailButtons: [
+    'button[type="submit"][value="email"]',
+    'button[name="intent"][value="email"]',
+    'button[type="submit"]:has-text("Continue"):not(:has-text("Google")):not(:has-text("Apple")):not(:has-text("Microsoft")):not(:has-text("phone")):not(:has-text("Phone"))',
+    'button:has-text("Continue"):not(:has-text("Google")):not(:has-text("Apple")):not(:has-text("Microsoft")):not(:has-text("phone")):not(:has-text("Phone"))',
+    'button[type="submit"]',
+    'button:has-text("Next")',
+    'button:has-text("Tiếp tục")',
+    'button:has-text("Log in")'
+  ],
+  passwordInputs: [
+    'input[name="current-password"]',
+    'input[type="password"]',
+    'input[name="password"]',
+    'input[id*="password" i]',
+    'input[autocomplete="current-password"]',
+    'input[placeholder*="password" i]',
+    'input[placeholder*="mật khẩu" i]'
+  ],
+  passwordButtons: [
+    'button[type="submit"][value="validate"]',
+    'button[name="intent"][value="validate"]',
+    'button[type="submit"]:has-text("Continue"):not(:has-text("code"))',
+    'button:has-text("Continue"):not(:has-text("code"))',
+    'button[type="submit"]',
+    'button:has-text("Verify")',
+    'button:has-text("Confirm")',
+    'button:has-text("Next")',
+    'button:has-text("Log in")',
+    'button:has-text("Sign in")',
+    'button:has-text("Đăng nhập")',
+    'button:has-text("Xác nhận")'
+  ],
+  otpInputs: [
+    'input[name="verification-code"]',
+    'input[name="code"]',
+    'input[autocomplete="one-time-code"]',
+    'input[inputmode="numeric"][maxlength="6"]',
+    'input[placeholder="000000"]',
+    'input[placeholder*="6-digit" i]',
+    'input[placeholder*="digit" i]',
+    'input[inputmode="numeric"]',
+    'input[id*="code" i]',
+    'input[placeholder*="code" i]',
+    'input[placeholder*="verification" i]',
+    'input[aria-label*="code" i]',
+    '[role="dialog"] input[name="verification-code"]',
+    '[role="dialog"] input[inputmode="numeric"]',
+    '[role="dialog"] input[name*="code" i]',
+    '[role="dialog"] input[placeholder*="code" i]',
+    '[role="dialog"] input[placeholder*="123"]',
+    '[role="dialog"] input[placeholder*="000"]'
+  ],
+  otpButtons: [
+    'button[type="submit"]',
+    'button:has-text("Continue")',
+    'button:has-text("Verify")',
+    'button:has-text("Confirm")',
+    'button:has-text("Turn on")',
+    'button:has-text("Enable")',
+    'button:has-text("Next")',
+    'button:has-text("Submit")',
+    'button:has-text("Bật")',
+    'button:has-text("Xác nhận")'
+  ],
+  consentButtons: [
+    'button:has-text("Continue")',
+    'button:has-text("Authorize")',
+    'button:has-text("Allow")',
+    'button:has-text("Accept")',
+    'button:has-text("Yes")'
+  ],
+
+  // Phone Verification Form
+  phoneInputs: [
+    'input[type="tel"]',
+    'input[name="phone"]',
+    'input[name="phone_number"]',
+    'input[name="phoneNumber"]',
+    'input[autocomplete="tel"]',
+    'input[autocomplete="tel-national"]',
+    'input[id*="phone" i]',
+    'input[placeholder*="phone" i]',
+    'input[placeholder*="số điện thoại" i]',
+    'input[aria-label*="phone" i]'
+  ],
+  phoneSubmitButtons: [
+    'button[type="submit"]:has-text("Send code")',
+    'button[type="submit"]:has-text("Continue")',
+    'button[type="submit"]:has-text("Verify")',
+    'button:has-text("Send code via SMS")',
+    'button:has-text("Send code")',
+    'button:has-text("Send SMS")',
+    'button:has-text("Gửi mã")',
+    'button[type="submit"]',
+    'button:has-text("Continue")',
+    'button:has-text("Next")',
+    'button:has-text("Tiếp tục")'
+  ],
+  phoneCountrySelects: [
+    'select[name*="country" i]',
+    'select[autocomplete*="country" i]',
+    'select[aria-label*="country" i]',
+    'select[id*="country" i]'
+  ],
+  phoneCountryButtons: [
+    'button[aria-label*="country" i]',
+    'button[data-testid*="country" i]',
+    '[role="combobox"][aria-label*="country" i]',
+    'button[role="combobox"]',
+    '[aria-haspopup="listbox"]',
+    'button:has-text("+1")',
+    'button:has-text("United States")'
+  ],
+
+  // ChatGPT Web App Settings & MFA
+  profileButtons: [
+    'button[data-testid="profile-button"]',
+    'button[data-testid="user-menu-button"]',
+    'button[data-testid="accounts-profile-button"]',
+    'button[aria-label*="user menu" i]',
+    'button[aria-label*="profile" i]',
+    'button[aria-label*="account" i]',
+    'button:has(img[alt*="User" i])',
+    'button[id*="user-menu" i]',
+    'div[role="button"]:has(img)',
+    'button:has-text("Profile")'
+  ],
+  settingsMenuItem: [
+    'div[role="menuitem"]:has-text("Settings")',
+    'div[role="menuitem"]:has-text("Cài đặt")',
+    'button[role="menuitem"]:has-text("Settings")',
+    'a[role="menuitem"]:has-text("Settings")',
+    '[data-testid="settings-menu-item"]',
+    'button:has-text("Settings")',
+    'button:has-text("Cài đặt")'
+  ],
+  securityTab: [
+    'a[href="/settings/security"]',
+    'a[href*="/settings/security"]',
+    ':is(a, button, div, [role="tab"]):has-text("Security and login")',
+    ':is(a, button, div, [role="tab"]):has-text("Bảo mật và đăng nhập")',
+    'button[role="tab"]:has-text("Security")',
+    'button[role="tab"]:has-text("Bảo mật")',
+    'div[role="tab"]:has-text("Security")',
+    'div[role="tab"]:has-text("Bảo mật")',
+    'a:has-text("Security")',
+    'button:has-text("Security")',
+    '[data-testid*="security" i]'
+  ],
+  mfaDisableButtons: [
+    '#modal-disable-sms-mfa button:has-text("Remove")',
+    '[data-testid="modal-disable-sms-mfa"] button:has-text("Remove")',
+    '[data-testid="modal-disable-sms-mfa"] button.btn-danger',
+    ':is([role="dialog"], [role="alertdialog"]) button:has-text("Remove")',
+    'button[role="switch"][aria-checked="true"]',
+    'button[role="switch"][data-state="checked"]',
+    ':is(div, section):has-text("Authenticator app") button[role="switch"][aria-checked="true"]',
+    ':is(div, section):has-text("Multi-factor authentication") button:is(:has-text("Disable"), :has-text("Turn off"), :has-text("Tắt"), :has-text("Remove"))',
+    ':is(div, section):has-text("MFA") button:is(:has-text("Disable"), :has-text("Turn off"), :has-text("Tắt"))',
+    'button:has-text("Turn off")',
+    'button:has-text("Disable")',
+    'button:has-text("Tắt")',
+    'button:has-text("Remove")'
+  ],
+  mfaEnableButtons: [
+    'button[role="switch"][aria-checked="false"]',
+    'button[role="switch"][data-state="unchecked"]',
+    ':is(div, section):has-text("Authenticator app") button[role="switch"][aria-checked="false"]',
+    ':is(div, section):has-text("Multi-factor authentication") button:is(:has-text("Enable"), :has-text("Turn on"), :has-text("Set up"), :has-text("Setup"), :has-text("Bật"), :has-text("Kích hoạt"))',
+    ':is(div, section):has-text("MFA") button:is(:has-text("Enable"), :has-text("Turn on"), :has-text("Set up"), :has-text("Bật"))',
+    ':is(div, section):has-text("Bảo mật hai lớp") button:is(:has-text("Enable"), :has-text("Turn on"), :has-text("Bật"))',
+    'button:has-text("Turn on")',
+    'button:has-text("Enable")',
+    'button:has-text("Set up")',
+    'button:has-text("Setup")',
+    'button:has-text("Bật")',
+    'button:has-text("Kích hoạt")',
+    'button:has-text("Configure")'
+  ],
+  authenticatorOption: [
+    ':is(button, div, label):text-matches("authenticator", "i")',
+    'button:has-text("Authenticator app")',
+    'button:has-text("Authenticator")',
+    'div[role="button"]:has-text("Authenticator")',
+    'label:has-text("Authenticator")'
+  ],
+  cantScanQrButtons: [
+    ':is([role="dialog"], [role="alertdialog"]) :is(button, [role="tab"], [role="radio"], [role="button"]):text-is("Key")',
+    ':is([role="dialog"], [role="alertdialog"]) :is(button, [role="tab"], [role="radio"], [role="button"]):text-is("Khóa")',
+    'button:has-text("Can’t scan? Enter the code manually")',
+    'button:has-text("Can\'t scan? Enter the code manually")',
+    'button:has-text("Trouble scanning?")',
+    'button:has-text("Trouble scanning")',
+    'a:has-text("Trouble scanning?")',
+    'a:has-text("Trouble scanning")',
+    ':is(button, a, span):has-text("Trouble scanning")',
+    'button:has-text("Can\'t scan")',
+    'button:has-text("Can’t scan")',
+    'a:has-text("Can\'t scan")',
+    'a:has-text("Can’t scan")',
+    'button:has-text("Setup key")',
+    'a:has-text("Setup key")',
+    'button:has-text("Enter manual key")',
+    'button:has-text("Enter code manually")',
+    'button:has-text("Manual entry")',
+    'button:has-text("setup key")',
+    'button:has-text("Không thể quét mã")',
+    'button:has-text("Không thể quét")',
+    'a:has-text("Không thể quét")',
+    ':is(button, a, [role="button"], span):text-matches("can[\'\u2019]?t scan|trouble scan|trouble|manual|setup key|setup code|secret key|không thể quét", "i")',
+    'text="Can’t scan QR code?"',
+    'text="Can\'t scan QR code?"',
+    'text="Can’t scan it?"',
+    'text="Can\'t scan it?"'
+  ],
+  manualKeyElements: [
+    '[data-dd-privacy="hidden"] span[dir="ltr"]',
+    'span[dir="ltr"].break-all',
+    'code.break-all',
+    'input[readonly]',
+    'input[value]',
+    'code',
+    'pre',
+    'span.font-mono',
+    'div.font-mono',
+    'div[data-testid*="secret" i]',
+    'div[data-testid*="key" i]',
+    'p:has-text("Key:")',
+    '[data-clipboard-text]',
+    '[data-copy-text]'
+  ],
+  recoveryCodeElements: [
+    'code',
+    'pre',
+    'div[data-testid*="recovery" i]',
+    'div.font-mono',
+    'ul.font-mono'
+  ],
+  doneButtons: [
+    'button:has-text("Done")',
+    'button:has-text("Hoàn tất")',
+    'button:has-text("Close")',
+    'button:has-text("Finish")',
+    'button:has-text("Continue")',
+    'button:has-text("Copy codes")',
+    'button:has-text("Download")'
+  ]
+}

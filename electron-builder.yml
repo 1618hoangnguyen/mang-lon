@@ -1,0 +1,35 @@
+appId: com.3h.codexautologin
+productName: Codex Auto Login
+copyright: Copyright © 2026 3H
+
+directories:
+  output: dist
+  buildResources: resources
+
+files:
+  - out/**/*
+  - '!out/web/**/*'
+  - resources/**/*
+  - package.json
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: resources/icon.ico
+
+nsis:
+  oneClick: true
+  perMachine: false
+  allowElevation: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: Codex Auto Login
+  artifactName: ${productName}-Setup-${version}.${ext}
+
+portable:
+  artifactName: ${productName}-Portable-${version}.${ext}

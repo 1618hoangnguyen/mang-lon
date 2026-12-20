@@ -1,0 +1,538 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+
+const world = vi.hoisted(() => ({
+  accounts: [] as any[],
+  members: [] as any[],
+  invites: [] as any[],
+  quota: {} as Record<string, any>,
+  inviteError: '',
+  joinError: '',
+  autoAdd: false,
+  seats: 2 as number | undefined,
+  kickError: '',
+  kickRemoves: true,
+  listFailsAfterKick: false,
+  listError: '',
+  mail: {} as { link?: string; error?: string; fatal?: boolean },
+  joinLinks: [] as string[],
+  kicked: [] as string[],
+  invited: [] as string[],
+  revoked: [] as string[],
+  alerts: [] as string[],
+  settings: {} as Record<string, any>
+}))
+
+vi.mock('../src/main/store/settings', () => ({
+  getAppDataDir: () => process.env.CODEX_DATA_DIR as string,
+  settingsManager: { get: async () => world.settings }
+}))
+
+vi.mock('../src/main/store/vault', () => ({
+  vault: {
+    get: async (id: string) => world.accounts.find((a) => a.id === id),
+    list: async () => world.accounts,
+    upsert: async () => {}
+  }
+}))
+vi.mock('../src/main/services/workspaceClient', () => ({
+  resolveWorkspaceAccountId: async () => 'ws',
+  getWorkspaceOverview: async () => {
+    if (world.listError) throw new Error(world.listError)
+    return { members: [...world.members], invites: [...world.invites], seatsEntitled: world.seats }
+  },
+  removeWorkspaceMember: async (_t: string, _w: string, id: string) => {
+    world.kicked.push(world.members.find((m) => m.id === id).email)
+    if (world.kickRemoves) world.members = world.members.filter((m) => m.id !== id)
+    if (world.listFailsAfterKick) world.listError = 'timeout'
+    if (world.kickError) throw new Error(world.kickError)
+  },
+  inviteWorkspaceMembers: async (_t: string, _w: string, emails: string[]) => {
+    if (world.inviteError) throw new Error(world.inviteError)
+    world.invited.push(emails[0])
+    if (world.autoAdd) world.members.push({ id: `m-${emails[0]}`, email: emails[0], role: 'standard-user' })
+    else world.invites.push({ emailAddress: emails[0] })
+  },
+  revokeWorkspaceInvite: async (_t: string, _w: string, email: string) => {
+    world.revoked.push(email)
+    world.invites = world.invites.filter((i) => i.emailAddress !== email)
+  }
+}))
+vi.mock('../src/main/services/quotaClient', async (original) => ({
+  ...(await original<any>()),
+  fetchAccountQuota: async (token: string) => world.quota[token] ?? usage(10)
+}))
+vi.mock('../src/main/automation/browserPool', () => ({
+  BrowserPool: {
+    createSession: async () => ({ page: {} }),
+    safeClose: async () => {},
+    closeSharedBrowser: async () => {}
+  }
+}))
+vi.mock('../src/main/automation/workspaceJoinFlow', () => ({
+  runWorkspaceJoinFlow: async (_page: unknown, email: string, _p: string, _t: string, _s: unknown, link: string) => {
+    world.joinLinks.push(link)
+    if (world.joinError) return { success: false, error: world.joinError }
+    world.invites = world.invites.filter((i) => i.emailAddress !== email)
+    world.members.push({ id: `m-${email}`, email, role: 'standard-user' })
+    return { success: true }
+  }
+}))
+vi.mock('../src/main/services/emailOtpClient', () => ({ fetchInviteLink: async () => world.mail }))
+vi.mock('../src/main/automation/loginFlow', () => ({
+  runLoginFlow: async (_page: unknown, email: string) => ({
+    success: true,
+    tokens: { access_token: `new-${email}`, refresh_token: 'r' }
+  })
+}))
+vi.mock('../src/main/oauth/callbackServer', () => ({ callbackServer: { start: async () => {} } }))
+vi.mock('../src/main/services/seatAlerts', () => ({
+  sendSeatAlert: async (message: string) => {
+    world.alerts.push(message)
+    return true
+  }
+}))
+
+function usage(percent: number) {
+  return { limitReached: false, checkedAt: '', primary: { usedPercent: percent } }
+}
+
+import {
+  runWorkspaceAutoRotateOnce,
+  rankReplacementCandidates,
+  setWorkspaceSeatReadyListener,
+  WorkspaceAutoRotateMonitor,
+  rotateTimings
+} from '../src/main/services/workspaceAutoRotate'
+import { loadPendingSwaps } from '../src/main/services/pendingSwaps'
+import {
+  listCliProxyRuntimeCredentials,
+  pushAccountsToCliProxyApi
+} from '../src/main/integrations/cliProxyApi'
+
+const account = (name: string, extra: any = {}) => ({
+  id: name,
+  email: `${name}@x.com`,
+  status: 'ok',
+  tokens: { accessToken: name },
+  credential: { password: 'p' },
+  ...extra
+})
+const options = { ownerAccountId: 'owner', quotaThresholdPercent: 98, proxySyncTarget: 'none' as const }
+let dataDir = ''
+
+beforeEach(() => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rotate-'))
+  process.env.CODEX_DATA_DIR = dataDir
+  world.accounts = [account('owner'), account('old'), account('new1'), account('new2')]
+  world.members = [
+    { id: 'm-owner', email: 'owner@x.com', role: 'account-owner' },
+    { id: 'm-old', email: 'old@x.com', role: 'standard-user' }
+  ]
+  world.invites = []
+  world.quota = { old: usage(99) }
+  world.inviteError = ''
+  world.joinError = ''
+  world.autoAdd = false
+  world.seats = 2
+  world.kickError = ''
+  world.kickRemoves = true
+  world.listFailsAfterKick = false
+  world.listError = ''
+  world.mail = { link: 'https://chatgpt.com/auth/login?x=1' }
+  world.joinLinks = []
+  Object.assign(rotateTimings, { seatCheckDelayMs: 0, inviteMailWaitMs: 0, inviteMailPollMs: 0 })
+  world.kicked = []
+  world.invited = []
+  world.revoked = []
+  world.alerts = []
+  world.settings = { browserChannel: 'chrome', cliProxyAuthDir: dataDir }
+})
+
+afterEach(() => {
+  setWorkspaceSeatReadyListener(null)
+  delete process.env.CODEX_DATA_DIR
+  fs.rmSync(dataDir, { recursive: true, force: true })
+})
+
+describe('đổi seat', () => {
+  it('đổi trọn vẹn và không để lại swap dang dở', async () => {
+    const readyEvents: any[] = []
+    setWorkspaceSeatReadyListener((ev) => {
+      readyEvents.push(ev)
+    })
+    const res = await runWorkspaceAutoRotateOnce(options)
+    expect(world.kicked).toEqual(['old@x.com'])
+    expect(res.swaps[0]).toMatchObject({ kicked: true, invited: true, joined: true, reloggedIn: true })
+    expect(loadPendingSwaps()).toEqual([])
+    expect(world.alerts).toHaveLength(1)
+    expect(world.alerts[0]).toContain('Đổi seat thành công: old@x.com → new1@x.com')
+    expect(readyEvents).toEqual([{ email: 'new1@x.com', workspaceId: 'ws', kickedEmail: 'old@x.com' }])
+    expect(world.accounts.find((a) => a.email === 'old@x.com')?.planType).toBe('free')
+  })
+
+  it('acc được vào lại ngay khi mời thì không đọc mail, không mở link', async () => {
+    world.autoAdd = true
+    world.mail = { error: 'không được gọi tới', fatal: true }
+    const res = await runWorkspaceAutoRotateOnce(options)
+    expect(res.swaps[0]).toMatchObject({ joined: true, reloggedIn: true })
+    expect(world.joinLinks).toEqual([])
+  })
+
+  it('seat còn trống thì tham gia bằng link trong thư mời', async () => {
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.joinLinks).toEqual(['https://chatgpt.com/auth/login?x=1'])
+  })
+
+  it('chưa có thư mời thì báo rõ và giữ swap để thử lại', async () => {
+    world.mail = { error: 'chưa thấy thư mời gửi tới' }
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.joinLinks).toEqual([])
+    expect(world.alerts.join()).toContain('Không lấy được link mời: chưa thấy thư mời')
+    expect(loadPendingSwaps()).toHaveLength(1)
+  })
+
+  it('Worker cấu hình sai thì không thu hồi lời mời, không đốt acc dự phòng', async () => {
+    world.mail = { error: 'Worker bản cũ', fatal: true }
+    for (let i = 0; i < 4; i++) await runWorkspaceAutoRotateOnce(options)
+    expect(world.invited).toEqual(['new1@x.com'])
+    expect(world.revoked).toEqual([])
+    expect(loadPendingSwaps()).toHaveLength(1)
+  })
+
+  it('không kick khi không có acc dự phòng dùng được (check quota trực tiếp)', async () => {
+    world.quota.new1 = usage(100)
+    world.quota.new2 = { limitReached: false, checkedAt: '', error: 'HTTP 401' }
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.kicked).toEqual([])
+    expect(world.alerts.join()).toContain('Không còn tài khoản dự phòng')
+  })
+
+  it('mời lỗi thì chu kỳ sau làm tiếp, không kick lại', async () => {
+    world.inviteError = 'boom'
+    await runWorkspaceAutoRotateOnce(options)
+    expect(loadPendingSwaps()).toHaveLength(1)
+    expect(world.alerts.join()).toContain('boom')
+
+    world.inviteError = ''
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.kicked).toEqual(['old@x.com'])
+    expect(world.members.map((m) => m.email)).toContain('new1@x.com')
+    expect(loadPendingSwaps()).toEqual([])
+  })
+
+  it('join lỗi 3 lần thì thu hồi lời mời và chuyển sang acc khác', async () => {
+    world.joinError = 'captcha'
+    for (let i = 0; i < 3; i++) await runWorkspaceAutoRotateOnce(options)
+    expect(world.revoked).toEqual(['new1@x.com'])
+    expect(world.invited).toEqual(['new1@x.com'])
+
+    world.joinError = ''
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.invited).toEqual(['new1@x.com', 'new2@x.com'])
+    expect(loadPendingSwaps()).toEqual([])
+  })
+
+  it('kick hết giờ chờ nhưng acc đã rời thì vẫn đổi seat như thường', async () => {
+    world.kickError = 'The operation was aborted due to timeout'
+    const res = await runWorkspaceAutoRotateOnce(options)
+    expect(res.swaps).toHaveLength(1)
+    expect(res.swaps[0]).toMatchObject({ kicked: true, joined: true, reloggedIn: true })
+    expect(world.invited).toEqual(['new1@x.com'])
+    expect(loadPendingSwaps()).toEqual([])
+  })
+
+  it('kick lỗi thật thì không mời ai, chu kỳ sau kick lại', async () => {
+    world.kickError = 'boom'
+    world.kickRemoves = false
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.invited).toEqual([])
+    expect(world.alerts.join()).toContain('Kick thất bại: boom')
+
+    world.kickError = ''
+    world.kickRemoves = true
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.kicked).toEqual(['old@x.com', 'old@x.com'])
+    expect(world.invited).toEqual(['new1@x.com'])
+    expect(loadPendingSwaps()).toEqual([])
+  })
+
+  it('kick lỗi và không đọc lại được thì chu kỳ sau làm tiếp, gỡ cả file proxy', async () => {
+    const file = path.join(dataDir, 'codex-old.json')
+    fs.writeFileSync(file, JSON.stringify({ type: 'codex', email: 'old@x.com' }))
+    const withProxy = { ...options, proxySyncTarget: 'cliProxyApi' as const }
+    world.kickError = 'timeout'
+    world.listFailsAfterKick = true
+    await runWorkspaceAutoRotateOnce(withProxy)
+    expect(loadPendingSwaps()).toHaveLength(1)
+    expect(fs.existsSync(file)).toBe(true)
+
+    world.listFailsAfterKick = false
+    world.listError = ''
+    await runWorkspaceAutoRotateOnce(withProxy)
+    expect(fs.existsSync(file)).toBe(false)
+    expect(world.invited).toEqual(['new1@x.com'])
+    expect(loadPendingSwaps()).toEqual([])
+  })
+
+  it('seat trống sẵn thì tự lấp, đủ rồi thì thôi', async () => {
+    world.members = world.members.filter((m) => m.email === 'owner@x.com')
+    const res = await runWorkspaceAutoRotateOnce(options)
+    expect(res.swaps[0]).toMatchObject({ kicked: false, joined: true, reloggedIn: true })
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.kicked).toEqual([])
+    expect(world.invited).toEqual(['new1@x.com'])
+    expect(world.alerts.join()).toContain('Đã lấp seat trống: new1@x.com')
+    expect(loadPendingSwaps()).toEqual([])
+  })
+
+  it('hai seat trống, một lời mời lỗi thì chu kỳ sau vẫn lấp đủ và không mời lố', async () => {
+    world.members = world.members.filter((m) => m.email === 'owner@x.com')
+    world.seats = 3
+    world.inviteError = 'boom'
+    await runWorkspaceAutoRotateOnce(options)
+    expect(loadPendingSwaps()).toHaveLength(2)
+
+    world.inviteError = ''
+    await runWorkspaceAutoRotateOnce(options)
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.members).toHaveLength(3)
+    expect(world.invited).toHaveLength(2)
+    expect(loadPendingSwaps()).toEqual([])
+  })
+
+  it('không đọc được số seat đã mua thì không tự mời, chỉ cảnh báo', async () => {
+    world.members = world.members.filter((m) => m.email === 'owner@x.com')
+    world.seats = undefined
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.invited).toEqual([])
+    expect(world.alerts.join()).toContain('Không đọc được số seat')
+  })
+
+  it('chỉ tính seat default đã trả tiền và chưa lên lịch bỏ', async () => {
+    const { getWorkspaceOverview } = await vi.importActual<any>('../src/main/services/workspaceClient')
+    const original = globalThis.fetch
+    const reply = (body: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) })
+    globalThis.fetch = vi.fn(async (url: string) =>
+      url.includes('/subscriptions')
+        ? reply({
+            seats_entitled: 5,
+            seat_capacity: [
+              { type: 'default', paid: 3, pending_unoccupied_removal: 1 },
+              { type: 'prolite', paid: 2 }
+            ]
+          })
+        : reply({ items: [] })
+    ) as any
+    const overview = await getWorkspaceOverview('t', 'ws')
+    globalThis.fetch = original
+    expect(overview.seatsEntitled).toBe(2)
+  })
+
+  it('seat đã được lấp bằng tay thì không mời thêm', async () => {
+    world.inviteError = 'boom'
+    await runWorkspaceAutoRotateOnce(options)
+    world.inviteError = ''
+    world.members.push({ id: 'm-hand', email: 'hand@x.com', role: 'standard-user' })
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.invited).toEqual([])
+    expect(loadPendingSwaps()).toEqual([])
+  })
+
+  it('CPA báo hết quota nhưng quota thật còn thì không kick', async () => {
+    world.quota = { old: usage(40) }
+    await runWorkspaceAutoRotateOnce({ ...options, proxyQuotaEmails: ['old@x.com'] })
+    expect(world.kicked).toEqual([])
+  })
+
+  it('check quota thành viên lỗi thì cảnh báo và giữ nguyên seat', async () => {
+    world.quota = { old: { limitReached: false, checkedAt: '', error: 'HTTP 401' } }
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.kicked).toEqual([])
+    expect(world.alerts.join()).toContain('HTTP 401')
+  })
+
+  it('hai chu kỳ không chạy chồng nhau', async () => {
+    const [first, second] = await Promise.all([
+      runWorkspaceAutoRotateOnce(options),
+      runWorkspaceAutoRotateOnce(options)
+    ])
+    expect(first.busy).toBeUndefined()
+    expect(second.busy).toBe(true)
+    expect(world.kicked).toEqual(['old@x.com'])
+  })
+
+  it('không đưa acc đã tắt trên CPA vào seat', async () => {
+    fs.writeFileSync(
+      path.join(dataDir, 'codex-new1.json'),
+      JSON.stringify({ type: 'codex', email: 'new1@x.com', disabled: true })
+    )
+    await runWorkspaceAutoRotateOnce({ ...options, proxySyncTarget: 'cliProxyApi' })
+    expect(world.invited).toEqual(['new2@x.com'])
+  })
+
+  it('đẩy token mới vẫn giữ trạng thái tắt và tuỳ chỉnh của file cũ', () => {
+    const file = path.join(dataDir, 'old-name.json')
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ type: 'codex', email: 'new1@x.com', disabled: true, priority: 5 })
+    )
+    const res = pushAccountsToCliProxyApi([account('new1') as any], dataDir)
+    const written = JSON.parse(fs.readFileSync(path.join(dataDir, res.writtenFiles[0]), 'utf-8'))
+    expect(written).toMatchObject({ disabled: true, priority: 5, access_token: 'new1' })
+    expect(fs.existsSync(file)).toBe(false)
+  })
+
+  it('loại acc expired và acc thiếu mật khẩu khỏi danh sách dự phòng', () => {
+    const ranked = rankReplacementCandidates(
+      [account('a', { status: 'expired' }), account('b', { credential: undefined }), account('c')] as any,
+      {
+        inWorkspaceEmails: new Set(),
+        usedReplacementEmails: new Set(),
+        thresholdPercent: 98,
+        preferWithPassword: true,
+        requirePassword: true
+      }
+    )
+    expect(ranked.map((a) => a.id)).toEqual(['c'])
+  })
+})
+
+describe('trigger sớm từ CPA', () => {
+  it('đọc cooldown quota của CPA', async () => {
+    const original = globalThis.fetch
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        files: [
+          { email: 'q@x.com', provider: 'codex', status: 'active', cooldowns: [{ reason: 'quota' }] },
+          { email: 'ok@x.com', provider: 'codex', status: 'active', cooldowns: [] }
+        ]
+      })
+    })) as any
+    const { credentials } = await listCliProxyRuntimeCredentials(dataDir)
+    globalThis.fetch = original
+    expect(credentials.map((c) => c.quotaExceeded)).toEqual([true, false])
+  })
+
+  it('chạy ngay một lần cho thành viên, bỏ qua acc ngoài workspace và không lặp lại liên tục', async () => {
+    const run = vi.fn(async (_options: any) => ({
+      success: true,
+      checkedMembers: 1,
+      exhaustedCount: 0,
+      swaps: [],
+      workspaceEmails: ['old@x.com']
+    }))
+    const credential = (email: string) => ({ email, quotaExceeded: true }) as any
+    const list = vi.fn(async () => ({
+      available: true,
+      port: 8317,
+      credentials: [credential('old@x.com'), credential('outsider@x.com')]
+    }))
+    const monitor = new WorkspaceAutoRotateMonitor({ run, listProxyCredentials: list })
+    monitor.start({ ...options, proxySyncTarget: 'cliProxyApi' }, { skipImmediateTick: true })
+    ;(monitor as any).workspaceEmails = new Set(['old@x.com'])
+
+    const now = Date.now()
+    await monitor.pollProxyQuota(now)
+    await monitor.pollProxyQuota(now + 30_000)
+    monitor.stop()
+
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0].proxyQuotaEmails).toEqual(['old@x.com'])
+  })
+
+  it('không hỏi CPA và không báo lỗi khi đích đồng bộ là none (chỉ Vault)', async () => {
+    const run = vi.fn(async () => ({ success: true, checkedMembers: 0, exhaustedCount: 0, swaps: [] }))
+    const list = vi.fn(async () => ({ available: false, port: 8317, credentials: [], error: 'ECONNREFUSED' }))
+    const monitor = new WorkspaceAutoRotateMonitor({ run, listProxyCredentials: list })
+    monitor.start({ ...options, proxySyncTarget: 'none' }, { skipImmediateTick: true })
+
+    await monitor.pollProxyQuota(Date.now())
+    monitor.stop()
+
+    expect(list).not.toHaveBeenCalled()
+    expect(run).not.toHaveBeenCalled()
+    expect(world.alerts).toHaveLength(0)
+  })
+
+  it('proxy báo hết quota của acc ngoài Workspace thì không chạy chu kỳ đổi seat', async () => {
+    const run = vi.fn(async (_options: any) => ({ success: true, checkedMembers: 0, exhaustedCount: 0, swaps: [] }))
+    const monitor = new WorkspaceAutoRotateMonitor({ run })
+    monitor.start(options, { skipImmediateTick: true })
+    ;(monitor as any).workspaceEmails = new Set(['old@x.com'])
+
+    monitor.triggerNow(['plus@x.com'])
+    expect(run).not.toHaveBeenCalled()
+    monitor.triggerNow(['plus@x.com', 'Old@x.com'])
+    monitor.stop()
+    expect(run.mock.calls[0][0].proxyQuotaEmails).toEqual(['Old@x.com'])
+  })
+
+  it('triggerNow gọi lúc đang bận sẽ xếp hàng chạy tiếp ngay sau khi chu kỳ hiện tại xong', async () => {
+    let releaseFirst!: () => void
+    const firstDone = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const run = vi.fn(async (opts: any) => {
+      if (run.mock.calls.length === 1) {
+        await firstDone
+      }
+      return {
+        success: true,
+        checkedMembers: 1,
+        exhaustedCount: 0,
+        swaps: [],
+        workspaceEmails: ['old@x.com']
+      }
+    })
+    const monitor = new WorkspaceAutoRotateMonitor({ run })
+    monitor.start(options, { skipImmediateTick: true })
+
+    monitor.triggerNow(['old@x.com'])
+    monitor.triggerNow(['old@x.com'])
+    expect(run).toHaveBeenCalledTimes(1)
+
+    releaseFirst()
+    await new Promise((r) => setTimeout(r, 30))
+    monitor.stop()
+
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0].proxyQuotaEmails).toEqual(['old@x.com'])
+  })
+})
+
+describe('cảnh báo Telegram', () => {
+  it('im lặng khi chưa cấu hình; che email và không gửi lặp khi đã cấu hình', async () => {
+    const { sendSeatAlert } = await vi.importActual<any>('../src/main/services/seatAlerts')
+    const original = globalThis.fetch
+    const fetchMock = vi.fn(async (_url: string, _init: any) => ({ ok: true, status: 200 }))
+    globalThis.fetch = fetchMock as any
+
+    expect(await sendSeatAlert('lỗi someone@x.com')).toBe(false)
+    process.env.TELEGRAM_BOT_TOKEN = 't'
+    process.env.TELEGRAM_CHAT_ID = '1'
+    const now = Date.now()
+    expect(await sendSeatAlert('lỗi someone@x.com', now)).toBe(true)
+    expect(await sendSeatAlert('lỗi someone@x.com', now + 1000)).toBe(false)
+    delete process.env.TELEGRAM_BOT_TOKEN
+    delete process.env.TELEGRAM_CHAT_ID
+    globalThis.fetch = original
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(String(fetchMock.mock.calls[0][1].body)).toContain('som***@x.com')
+
+    // Cấu hình trong Cài đặt được dùng khi không có biến môi trường
+    world.settings = { telegramBotToken: 'from-ui', telegramChatId: '2' }
+    globalThis.fetch = fetchMock as any
+    expect(await sendSeatAlert('lỗi khác', now)).toBe(true)
+    // Cùng khoá thì không gửi lại dù nội dung đổi
+    expect(await sendSeatAlert('còn 10 phút', now, 'Auto-Heal', 'a:fail')).toBe(true)
+    expect(await sendSeatAlert('còn 9 phút', now, 'Auto-Heal', 'a:fail')).toBe(false)
+    globalThis.fetch = original
+    expect(String(fetchMock.mock.calls[1][0])).toContain('botfrom-ui/')
+  })
+})

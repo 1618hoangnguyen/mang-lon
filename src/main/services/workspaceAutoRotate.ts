@@ -1,0 +1,1197 @@
+import fs from 'fs'
+import path from 'path'
+import { vault } from '../store/vault'
+import { settingsManager, getAppDataDir } from '../store/settings'
+import { Account } from '../store/models'
+import { BrowserPool } from '../automation/browserPool'
+import { runWorkspaceJoinFlow } from '../automation/workspaceJoinFlow'
+import { fetchInviteLink } from './emailOtpClient'
+import { runLoginFlow } from '../automation/loginFlow'
+import { callbackServer } from '../oauth/callbackServer'
+import { fetchAccountQuota, isQuotaExhausted, getMaxQuotaUsedPercent } from './quotaClient'
+import {
+  getWorkspaceOverview,
+  inviteWorkspaceMembers,
+  removeWorkspaceMember,
+  resolveWorkspaceAccountId,
+  revokeWorkspaceInvite
+} from './workspaceClient'
+import { sendSeatAlert } from './seatAlerts'
+import { loadPendingSwaps, savePendingSwaps, PendingSwap } from './pendingSwaps'
+import {
+  buildNineRouterConnection,
+  detectNineRouter,
+  importTo9Router,
+  removeFrom9RouterByEmail,
+  NineRouterDetectionResult
+} from '../integrations/nineRouter'
+import {
+  detectCliProxyApi,
+  pushAccountsToCliProxyApi,
+  removeAccountFromCliProxyApiByEmail,
+  listCliProxyRuntimeCredentials,
+  listCliProxyCodexFiles,
+  CliProxyDetectionResult
+} from '../integrations/cliProxyApi'
+
+export type ProxySyncTarget = 'none' | 'nineRouter' | 'cliProxyApi' | 'both'
+
+export interface WorkspaceRotateOptions {
+  ownerAccountId: string
+  workspaceAccountId?: string
+  quotaThresholdPercent?: number
+  replacementAccountIds?: string[]
+  autoJoin?: boolean
+  reloginAfterJoin?: boolean
+  proxySyncTarget?: ProxySyncTarget
+  autoSyncNineRouter?: boolean
+  autoSyncCliProxyApi?: boolean
+  removeKickedFromProxies?: boolean
+  headed?: boolean
+  proxyQuotaEmails?: string[]
+}
+
+export function resolveProxySyncFlags(options: {
+  proxySyncTarget?: ProxySyncTarget
+  autoSyncNineRouter?: boolean
+  autoSyncCliProxyApi?: boolean
+}): { autoSyncNineRouter: boolean; autoSyncCliProxyApi: boolean } {
+  if (options.proxySyncTarget) {
+    return {
+      autoSyncNineRouter:
+        options.proxySyncTarget === 'nineRouter' || options.proxySyncTarget === 'both',
+      autoSyncCliProxyApi:
+        options.proxySyncTarget === 'cliProxyApi' || options.proxySyncTarget === 'both'
+    }
+  }
+  return {
+    autoSyncNineRouter: options.autoSyncNineRouter ?? false,
+    autoSyncCliProxyApi: options.autoSyncCliProxyApi ?? false
+  }
+}
+
+export interface WorkspaceSwapRecord {
+  kickedEmail: string
+  kickedReason: string
+  replacementEmail?: string
+  kicked: boolean
+  invited: boolean
+  joined: boolean
+  reloggedIn: boolean
+  syncedNineRouter?: boolean
+  syncedCliProxyApi?: boolean
+  removedKickedFromNineRouter?: boolean
+  removedKickedFromCliProxyApi?: boolean
+  error?: string
+}
+
+export interface WorkspaceRotateResult {
+  success: boolean
+  checkedMembers: number
+  exhaustedCount: number
+  swaps: WorkspaceSwapRecord[]
+  error?: string
+  /** Chu kỳ khác đang chạy nên lần gọi này không làm gì */
+  busy?: boolean
+  /** Email đang là thành viên hoặc đã được mời */
+  workspaceEmails?: string[]
+}
+
+export interface WorkspaceProgressEvent {
+  time: string
+  message: string
+  level: 'info' | 'success' | 'error'
+  email?: string
+}
+
+export interface WorkspaceMonitorStatus {
+  running: boolean
+  intervalMinutes: number
+  ownerAccountId?: string
+  workspaceAccountId?: string
+  quotaThresholdPercent: number
+  lastRunAt?: string
+  lastSummary?: string
+}
+
+export interface WorkspaceSeatReadyEvent {
+  email: string
+  workspaceId: string
+  kickedEmail?: string
+}
+
+let externalBroadcaster: ((ev: WorkspaceProgressEvent) => void) | null = null
+let seatReadyListener: ((ev: WorkspaceSeatReadyEvent) => void | Promise<void>) | null = null
+let rotateCancelled = false
+
+export function cancelWorkspaceAutoRotate(): void {
+  rotateCancelled = true
+}
+
+export function setWorkspaceEventBroadcaster(fn: ((ev: WorkspaceProgressEvent) => void) | null): void {
+  externalBroadcaster = fn
+}
+
+export function setWorkspaceSeatReadyListener(
+  fn: ((ev: WorkspaceSeatReadyEvent) => void | Promise<void>) | null
+): void {
+  seatReadyListener = fn
+}
+
+function broadcastWorkspaceProgress(ev: WorkspaceProgressEvent): void {
+  if (externalBroadcaster) {
+    try {
+      externalBroadcaster(ev)
+    } catch {}
+  }
+  try {
+    if (process.versions?.electron) {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { BrowserWindow } = require('electron')
+      for (const win of BrowserWindow.getAllWindows()) {
+        try {
+          win.webContents.send('workspace:progress', ev)
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+interface ReplacementFilter {
+  inWorkspaceEmails: Set<string>
+  usedReplacementEmails: Set<string>
+  allowedIds?: Set<string>
+  thresholdPercent: number
+  preferWithPassword: boolean
+  requirePassword?: boolean
+}
+
+export function rankReplacementCandidates(
+  vaultAccounts: Account[],
+  options: ReplacementFilter
+): Account[] {
+  const candidates = vaultAccounts.filter((acc) => {
+    const emailLower = acc.email.toLowerCase()
+    if (options.inWorkspaceEmails.has(emailLower)) return false
+    if (options.usedReplacementEmails.has(emailLower)) return false
+    if (options.allowedIds && options.allowedIds.size > 0 && !options.allowedIds.has(acc.id)) {
+      return false
+    }
+    if (acc.status === 'locked' || acc.status === 'expired') return false
+    if (acc.tokens?.webOnly) return false
+    if (options.requirePassword && !acc.credential?.password) return false
+    if (isQuotaExhausted(acc.quota, options.thresholdPercent)) return false
+    return true
+  })
+
+  return candidates.sort((a, b) => {
+    if (options.preferWithPassword) {
+      const aPwd = a.credential?.password ? 1 : 0
+      const bPwd = b.credential?.password ? 1 : 0
+      if (aPwd !== bPwd) return bPwd - aPwd
+    }
+    const usedA = getMaxQuotaUsedPercent(a.quota)
+    const usedB = getMaxQuotaUsedPercent(b.quota)
+    const scoreA = usedA < 0 ? 10 : usedA
+    const scoreB = usedB < 0 ? 10 : usedB
+    return scoreA - scoreB
+  })
+}
+
+export function pickReplacementCandidate(
+  vaultAccounts: Account[],
+  options: ReplacementFilter
+): Account | null {
+  return rankReplacementCandidates(vaultAccounts, options)[0] ?? null
+}
+
+export async function syncSwappedSeatToLocalProxies(params: {
+  kickedEmail?: string
+  replacement?: Account
+  record: WorkspaceSwapRecord
+  detectedNineRouter: NineRouterDetectionResult
+  detectedCliProxy: CliProxyDetectionResult
+  autoSyncNineRouter: boolean
+  autoSyncCliProxyApi: boolean
+  removeKickedFromProxies: boolean
+  emit: (message: string, level?: 'info' | 'success' | 'error', email?: string) => void
+  nineRouterDataDir?: string
+}): Promise<void> {
+  const {
+    kickedEmail,
+    replacement,
+    record,
+    detectedNineRouter,
+    detectedCliProxy,
+    autoSyncNineRouter,
+    autoSyncCliProxyApi,
+    removeKickedFromProxies,
+    emit,
+    nineRouterDataDir
+  } = params
+
+  // A. Dọn nick cũ bị kick khỏi đích proxy đã chọn (chỉ đụng vào proxy mà người dùng đã chọn bật)
+  if (kickedEmail && removeKickedFromProxies) {
+    if (autoSyncNineRouter && detectedNineRouter.available && detectedNineRouter.port) {
+      const rm9 = await removeFrom9RouterByEmail(kickedEmail, detectedNineRouter.port, nineRouterDataDir)
+      if (rm9.success) {
+        record.removedKickedFromNineRouter = rm9.removed > 0
+        if (rm9.removed > 0) {
+          emit(
+            `[9router] Đã tự động gỡ ${kickedEmail} (${rm9.removed} kết nối cũ) khỏi cổng ${detectedNineRouter.port}.`,
+            'info',
+            kickedEmail
+          )
+        }
+      } else {
+        emit(`[9router] Không thể gỡ ${kickedEmail}: ${rm9.error}`, 'info', kickedEmail)
+      }
+    }
+
+    if (autoSyncCliProxyApi && detectedCliProxy.available) {
+      const rmCpa = removeAccountFromCliProxyApiByEmail(kickedEmail, detectedCliProxy.authDir)
+      if (rmCpa.success) {
+        record.removedKickedFromCliProxyApi = rmCpa.removedFiles.length > 0
+        if (rmCpa.removedFiles.length > 0) {
+          emit(
+            `[CLIProxyAPI] Đã tự động xoá ${rmCpa.removedFiles.length} file auth cũ của ${kickedEmail}.`,
+            'info',
+            kickedEmail
+          )
+        }
+      } else {
+        emit(`[CLIProxyAPI] Không thể xoá file của ${kickedEmail}: ${rmCpa.error}`, 'info', kickedEmail)
+      }
+    }
+  }
+
+  // B. Đẩy nick thay thế mới vào 9router & CLIProxyAPI (nếu có Access Token hợp lệ)
+  if (!replacement?.tokens?.accessToken) return
+
+  if (autoSyncNineRouter && detectedNineRouter.available && detectedNineRouter.port) {
+    const conn = buildNineRouterConnection(
+      replacement.tokens.accessToken,
+      replacement.tokens.refreshToken,
+      replacement.tokens.idToken,
+      replacement.tokens.expiresIn || 864000,
+      {
+        email: replacement.email,
+        accountId: replacement.chatgptAccountId,
+        planType: replacement.planType || 'team'
+      }
+    )
+    const res9 = await importTo9Router(conn, detectedNineRouter.port, {
+      replaceExisting: true,
+      dataDir: nineRouterDataDir
+    })
+    record.syncedNineRouter = res9.success
+    if (res9.success) {
+      emit(
+        `[9router] Đã tự động thêm ${replacement.email} vào 9router (cổng ${res9.port || detectedNineRouter.port})!`,
+        'success',
+        replacement.email
+      )
+    } else {
+      emit(`[9router] Chưa thể đồng bộ ${replacement.email}: ${res9.error}`, 'error', replacement.email)
+    }
+  }
+
+  if (autoSyncCliProxyApi && detectedCliProxy.available) {
+    const resCpa = pushAccountsToCliProxyApi([replacement], detectedCliProxy.authDir, {
+      createDirIfMissing: false,
+      deduplicateByEmail: true
+    })
+    record.syncedCliProxyApi = resCpa.success
+    if (resCpa.success) {
+      emit(
+        `[CLIProxyAPI] Đã tự động ghi ${resCpa.writtenFiles.join(', ')} vào ${resCpa.targetDir}!`,
+        'success',
+        replacement.email
+      )
+    } else {
+      emit(
+        `[CLIProxyAPI] Chưa thể ghi file auth cho ${replacement.email}: ${resCpa.error}`,
+        'error',
+        replacement.email
+      )
+    }
+  }
+}
+
+const MAX_SWAP_ATTEMPTS = 3
+const PENDING_SWAP_TTL_MS = 24 * 60 * 60 * 1000
+const PROXY_POLL_MS = 30 * 1000
+const PROXY_RETRIGGER_MS = 10 * 60 * 1000
+
+let cycleRunning = false
+
+export async function runWorkspaceAutoRotateOnce(
+  options: WorkspaceRotateOptions,
+  onProgress?: (ev: WorkspaceProgressEvent) => void
+): Promise<WorkspaceRotateResult> {
+  // Chạy tay và chạy theo lịch dùng chung danh sách swap dang dở nên không được chồng nhau
+  if (cycleRunning) {
+    const error = 'Đang có chu kỳ Auto-Rotate khác chạy.'
+    return { success: false, busy: true, checkedMembers: 0, exhaustedCount: 0, swaps: [], error }
+  }
+  cycleRunning = true
+  try {
+    return await runRotateCycle(options, onProgress)
+  } catch (err: any) {
+    const error = err?.message || String(err)
+    await sendSeatAlert(`Chu kỳ đổi seat bị lỗi: ${error}`)
+    return { success: false, checkedMembers: 0, exhaustedCount: 0, swaps: [], error }
+  } finally {
+    cycleRunning = false
+    await BrowserPool.closeSharedBrowser().catch(() => {})
+  }
+}
+
+export const rotateTimings = { seatChecks: 3, seatCheckDelayMs: 5000, inviteMailWaitMs: 120000, inviteMailPollMs: 5000 }
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function runRotateCycle(
+  options: WorkspaceRotateOptions,
+  onProgress?: (ev: WorkspaceProgressEvent) => void
+): Promise<WorkspaceRotateResult> {
+  rotateCancelled = false
+  const emit = (message: string, level: 'info' | 'success' | 'error' = 'info', email?: string) => {
+    const ev: WorkspaceProgressEvent = {
+      time: new Date().toISOString(),
+      message,
+      level,
+      email
+    }
+    onProgress?.(ev)
+    broadcastWorkspaceProgress(ev)
+  }
+  const fail = async (message: string, email?: string) => {
+    emit(message, 'error', email)
+    await sendSeatAlert(message)
+  }
+  // Kèm giờ bắt đầu để hai lần đổi giống nhau không bị bộ chống gửi lặp nuốt mất
+  const succeed = async (entry: PendingSwap, message: string) => {
+    const startedAt = new Date(entry.createdAt).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })
+    await sendSeatAlert(`${message}\nLý do: ${entry.kickedReason}\nBắt đầu: ${startedAt}`)
+  }
+  const abort =async (error: string, email?: string): Promise<WorkspaceRotateResult> => {
+    await fail(error, email)
+    return { success: false, checkedMembers: 0, exhaustedCount: 0, swaps: [], error }
+  }
+
+  const threshold = Math.max(50, Math.min(100, options.quotaThresholdPercent ?? 95))
+  const autoJoin = options.autoJoin ?? true
+  const reloginAfterJoin = options.reloginAfterJoin ?? true
+  const { autoSyncNineRouter, autoSyncCliProxyApi } = resolveProxySyncFlags(options)
+  const removeKickedFromProxies = options.removeKickedFromProxies ?? true
+
+  const owner = await vault.get(options.ownerAccountId)
+  const ownerToken = owner?.tokens?.accessToken
+  if (!owner || !ownerToken) {
+    return abort('Tài khoản Owner không tồn tại hoặc chưa có access token.')
+  }
+
+  let workspaceId = options.workspaceAccountId?.trim() || ''
+  try {
+    if (!workspaceId) {
+      workspaceId = await resolveWorkspaceAccountId(owner)
+    }
+  } catch (err: any) {
+    return abort(`Không lấy được Workspace ID: ${err?.message || String(err)}`, owner.email)
+  }
+
+  emit(`Đang tải danh sách thành viên Workspace (${workspaceId})...`, 'info', owner.email)
+  let overview
+  try {
+    overview = await getWorkspaceOverview(ownerToken, workspaceId)
+  } catch (err: any) {
+    return abort(`Lỗi đọc Workspace: ${err?.message || String(err)}`, owner.email)
+  }
+
+  const allVaultAccounts = await vault.list()
+  const vaultByEmail = new Map<string, Account>()
+  for (const acc of allVaultAccounts) {
+    vaultByEmail.set(acc.email.toLowerCase(), acc)
+  }
+
+  const memberEmails = new Set(overview.members.map((m) => m.email.toLowerCase()))
+  const inWorkspaceEmails = new Set(memberEmails)
+  for (const inv of overview.invites) inWorkspaceEmails.add(inv.emailAddress.toLowerCase())
+  let seatCount = overview.members.length + overview.invites.length
+
+  const allPending = loadPendingSwaps()
+  const otherWorkspaces = allPending.filter((p) => p.workspaceId !== workspaceId)
+  let pending = allPending.filter((p) => p.workspaceId === workspaceId)
+  const persist = () => savePendingSwaps([...otherWorkspaces, ...pending])
+  const drop = (entry: PendingSwap) => {
+    pending = pending.filter((p) => p !== entry)
+    persist()
+  }
+
+  const usedReplacementEmails = new Set<string>()
+  for (const p of pending) {
+    usedReplacementEmails.add(p.kickedEmail.toLowerCase())
+    if (p.replacementEmail) usedReplacementEmails.add(p.replacementEmail.toLowerCase())
+  }
+  // Acc người dùng đã tắt trên CPA thì không đưa vào seat
+  if (autoSyncCliProxyApi) {
+    const { cliProxyAuthDir } = await settingsManager.get()
+    for (const file of listCliProxyCodexFiles(cliProxyAuthDir).files) {
+      if (file.disabled) usedReplacementEmails.add(file.email)
+    }
+  }
+  const allowedIds =
+    options.replacementAccountIds && options.replacementAccountIds.length > 0
+      ? new Set(options.replacementAccountIds)
+      : undefined
+
+  const swaps: WorkspaceSwapRecord[] = []
+  const settings = await settingsManager.get()
+  const channel = settings.browserChannel === 'msedge' ? 'msedge' : 'chrome'
+
+  // Tự động kiểm tra 9router & CLIProxyAPI theo đúng đích người dùng đã chọn
+  const detectedNineRouter: NineRouterDetectionResult = autoSyncNineRouter
+    ? await detectNineRouter(settings.nineRouterPort)
+    : { available: false, hasCliAuth: false }
+  const detectedCliProxy: CliProxyDetectionResult = autoSyncCliProxyApi
+    ? detectCliProxyApi(settings.cliProxyAuthDir)
+    : { available: false, authDir: settings.cliProxyAuthDir || '', fileCount: 0 }
+
+  if (autoSyncNineRouter && !detectedNineRouter.available) {
+    emit(`[Auto-Sync] Đã chọn đẩy 9router nhưng chưa phát hiện 9router đang chạy.`, 'info')
+  }
+  if (autoSyncCliProxyApi && !detectedCliProxy.available) {
+    await fail(`[Auto-Sync] Đã chọn đẩy CLIProxyAPI nhưng không tìm thấy thư mục ${detectedCliProxy.authDir}.`)
+  }
+
+  // Chọn acc thay thế và check quota thật TRƯỚC khi đụng vào seat
+  const chooseReplacement = async (exclude: string[]): Promise<Account | null> => {
+    const ranked = rankReplacementCandidates(allVaultAccounts, {
+      inWorkspaceEmails,
+      usedReplacementEmails: new Set([...usedReplacementEmails, ...exclude]),
+      allowedIds,
+      thresholdPercent: threshold,
+      preferWithPassword: autoJoin,
+      requirePassword: autoJoin
+    })
+    for (const acc of ranked) {
+      if (!acc.tokens?.accessToken) continue
+      // Không lưu kết quả này vào Vault: đây là quota ngoài Workspace, sẽ ghi đè mốc hết quota cũ
+      const quota = await fetchAccountQuota(acc.tokens.accessToken)
+      if (quota.error) {
+        emit(`Bỏ qua acc dự phòng ${acc.email}: ${quota.error}`, 'info', acc.email)
+      } else if (isQuotaExhausted(quota, threshold)) {
+        emit(`Bỏ qua acc dự phòng ${acc.email}: đã hết quota`, 'info', acc.email)
+      } else {
+        usedReplacementEmails.add(acc.email.toLowerCase())
+        return acc
+      }
+    }
+    return null
+  }
+
+  // Ghi nhận một lần thất bại; quá số lần thì bỏ acc này để chu kỳ sau chọn acc khác
+  const recordFailure = async (entry: PendingSwap, message: string, invited: boolean) => {
+    entry.attempts++
+    const email = entry.replacementEmail as string
+    let note = `sẽ thử lại (lần ${entry.attempts}/${MAX_SWAP_ATTEMPTS})`
+    if (entry.attempts >= MAX_SWAP_ATTEMPTS) {
+      try {
+        if (invited) {
+          await revokeWorkspaceInvite(ownerToken, workspaceId, email)
+          inWorkspaceEmails.delete(email.toLowerCase())
+          seatCount--
+        }
+        entry.failedReplacements.push(email.toLowerCase())
+        entry.replacementEmail = undefined
+        entry.attempts = 0
+        note = 'chu kỳ sau sẽ chọn acc khác'
+      } catch (err: any) {
+        note = `không thu hồi được lời mời, cần xử lý tay: ${err?.message || String(err)}`
+      }
+    }
+    persist()
+    await fail(`${message} • ${note}`, email)
+  }
+
+  // Danh sách thành viên là căn cứ duy nhất để biết acc đã vào hay đã rời Workspace.
+  const seesMembership = async (email: string, expected: boolean): Promise<boolean> => {
+    for (let i = 0; i < rotateTimings.seatChecks; i++) {
+      if (i) await sleep(rotateTimings.seatCheckDelayMs)
+      const { members } = await getWorkspaceOverview(ownerToken, workspaceId)
+      if (members.some((m) => m.email.toLowerCase() === email.toLowerCase()) === expected) return true
+    }
+    return false
+  }
+  const hasJoined = (email: string) => seesMembership(email, true)
+
+  // Lượt đang chờ lấp một seat đã trống thật mà chưa có lời mời nào giữ chỗ
+  const claimsEmptySeat = (p: PendingSwap) =>
+    !p.joined &&
+    !memberEmails.has(p.kickedEmail.toLowerCase()) &&
+    !inWorkspaceEmails.has(p.replacementEmail?.toLowerCase() || '')
+  const emptySeatClaims = () => pending.filter(claimsEmptySeat).length
+  const seatName = (entry: PendingSwap) =>
+    entry.kickedEmail ? `Seat của ${entry.kickedEmail}` : 'Seat trống'
+
+  const waitForInviteLink = async (email: string, after: number) => {
+    const gmailImap =
+      settings.gmailImapEmail?.trim() && settings.gmailImapAppPassword?.trim()
+        ? {
+            email: settings.gmailImapEmail.trim(),
+            appPassword: settings.gmailImapAppPassword.trim(),
+            host: (settings.gmailImapHost || 'imap.gmail.com').trim()
+          }
+        : undefined
+    const config = {
+      workerUrl: settings.emailWorkerUrl || '',
+      apiKey: settings.emailWorkerApiKey || '',
+      gmailImap
+    }
+    const until = Date.now() + rotateTimings.inviteMailWaitMs
+    let found = await fetchInviteLink(config, email, after)
+    while (!found.link && !found.fatal && !rotateCancelled && Date.now() < until) {
+      await sleep(rotateTimings.inviteMailPollMs)
+      found = await fetchInviteLink(config, email, after)
+    }
+    return found
+  }
+
+  // Làm tiếp một lần đổi seat từ đúng bước còn thiếu. Trả về true khi không cần làm gì nữa.
+  const completeSwap = async (entry: PendingSwap, record: WorkspaceSwapRecord): Promise<boolean> => {
+    // Gỡ ở đây để lượt làm tiếp cũng gỡ, nếu không Auto-Heal sẽ đăng nhập lại acc đã bị kick
+    if (entry.kickedEmail && removeKickedFromProxies && (autoSyncNineRouter || autoSyncCliProxyApi)) {
+      await syncSwappedSeatToLocalProxies({
+        kickedEmail: entry.kickedEmail,
+        record,
+        detectedNineRouter,
+        detectedCliProxy,
+        autoSyncNineRouter,
+        autoSyncCliProxyApi,
+        removeKickedFromProxies: true,
+        emit
+      })
+    }
+
+    let replacement = entry.replacementEmail
+      ? vaultByEmail.get(entry.replacementEmail.toLowerCase())
+      : undefined
+    if (replacement && memberEmails.has(replacement.email.toLowerCase())) entry.joined = true
+
+    if (!entry.joined) {
+      if (replacement && inWorkspaceEmails.has(replacement.email.toLowerCase())) {
+        record.invited = true
+      } else {
+        if (seatCount >= entry.targetSeatCount) {
+          emit(`${seatName(entry)} đã được lấp bằng cách khác, bỏ qua.`, 'info', entry.kickedEmail || undefined)
+          return true
+        }
+        if (!replacement) {
+          replacement = (await chooseReplacement(entry.failedReplacements)) ?? undefined
+          if (!replacement) {
+            record.error = 'Không còn tài khoản dự phòng nào đủ điều kiện.'
+            await fail(`${seatName(entry)} chưa lấp được: ${record.error}`, entry.kickedEmail || undefined)
+            return false
+          }
+          entry.replacementEmail = replacement.email
+          entry.attempts = 0
+          persist()
+        }
+        record.replacementEmail = replacement.email
+        try {
+          emit(`Đang mời ${replacement.email} vào seat trống...`, 'info', replacement.email)
+          await inviteWorkspaceMembers(ownerToken, workspaceId, [replacement.email])
+          record.invited = true
+          inWorkspaceEmails.add(replacement.email.toLowerCase())
+          seatCount++
+          emit(`Đã gửi lời mời Workspace tới ${replacement.email}.`, 'success', replacement.email)
+        } catch (err: any) {
+          record.error = `Gửi lời mời thất bại: ${err?.message || String(err)}`
+          await recordFailure(entry, `Mời ${replacement.email} lỗi: ${record.error}`, false)
+          return false
+        }
+      }
+      record.replacementEmail = replacement.email
+
+      // Acc từng ở trong Workspace được vào lại ngay khi mời, không cần xác nhận.
+      let joined = false
+      try {
+        emit(`Đang kiểm tra seat của ${replacement.email}...`, 'info', replacement.email)
+        joined = await hasJoined(replacement.email)
+      } catch (err: any) {
+        record.error = `Không kiểm tra được seat: ${err?.message || String(err)}`
+        await fail(`${replacement.email}: ${record.error} • sẽ thử lại`, replacement.email)
+        return false
+      }
+
+      if (!joined) {
+        if (!autoJoin) {
+          const done = entry.kickedEmail ? `Đã kick ${entry.kickedEmail} và mời` : 'Seat trống: đã mời'
+          await succeed(entry, `✅ ${done} ${replacement.email}, chờ tham gia tay`)
+          return true
+        }
+        if (!replacement.credential?.password) {
+          await recordFailure(entry, `${replacement.email} không có mật khẩu để Auto-Join`, true)
+          return false
+        }
+
+        emit(`Seat còn trống, đang chờ thư mời gửi tới ${replacement.email}...`, 'info', replacement.email)
+        const mail = await waitForInviteLink(replacement.email, Date.parse(entry.createdAt) - 5 * 60 * 1000)
+        if (!mail.link) {
+          record.error = `Không lấy được link mời: ${mail.error}`
+          // Lỗi cấu hình Worker thì đổi acc cũng vô ích: giữ lời mời, không tính lượt.
+          if (mail.fatal) {
+            await fail(`Auto-Join ${replacement.email} chưa xong: ${record.error}`, replacement.email)
+            return false
+          }
+          await recordFailure(entry, `Auto-Join ${replacement.email} chưa xong: ${record.error}`, true)
+          return false
+        }
+
+        let joinSession: any
+        let joinError = ''
+        try {
+          joinSession = await BrowserPool.createSession({ headless: !options.headed, channel })
+          const joinRes = await runWorkspaceJoinFlow(
+            joinSession.page,
+            replacement.email,
+            replacement.credential.password,
+            replacement.credential.totpSecret,
+            (step) => emit(step, 'info', replacement!.email),
+            mail.link
+          )
+          if (!joinRes.success) joinError = joinRes.error || 'không rõ lý do'
+          joined = await hasJoined(replacement.email)
+        } catch (err: any) {
+          joinError = err?.message || String(err)
+        } finally {
+          if (joinSession) {
+            await BrowserPool.safeClose(joinSession.browser, joinSession.context)
+          }
+        }
+        if (!joined) {
+          record.error = joinError || 'đã mở link mời nhưng acc chưa có trong Workspace'
+          await recordFailure(entry, `Auto-Join ${replacement.email} chưa xong: ${record.error}`, true)
+          return false
+        }
+      }
+      entry.joined = true
+      entry.attempts = 0
+      persist()
+      emit(`${replacement.email} đã có trong Workspace.`, 'success', replacement.email)
+    }
+
+    if (!replacement) return true
+    record.replacementEmail = replacement.email
+    record.invited = true
+    record.joined = true
+
+    if (reloginAfterJoin) {
+      let loginSession: any
+      let loginError = ''
+      try {
+        if (!replacement.credential?.password) throw new Error('chưa lưu mật khẩu trong Vault')
+        await callbackServer.start()
+        loginSession = await BrowserPool.createSession({ headless: !options.headed, channel })
+        const loginRes = await runLoginFlow(
+          loginSession.page,
+          replacement.email,
+          replacement.credential.password,
+          replacement.credential.totpSecret,
+          (step) => emit(`[Cập nhật Token] ${step}`, 'info', replacement!.email)
+        )
+        if (loginRes.success && loginRes.tokens) {
+          const now = new Date().toISOString()
+          replacement.tokens = {
+            webOnly: loginRes.webOnly,
+            accessToken: loginRes.tokens.access_token,
+            refreshToken: loginRes.tokens.refresh_token,
+            idToken: loginRes.tokens.id_token,
+            expiresIn: loginRes.tokens.expires_in || 864000,
+            lastRefresh: now
+          }
+          replacement.chatgptAccountId = loginRes.accountId || workspaceId
+          replacement.planType = loginRes.planType || 'team'
+          replacement.status = 'ok'
+          replacement.updatedAt = now
+          await vault.upsert(replacement)
+          record.reloggedIn = true
+          emit(`Đã cập nhật OAuth Token Team mới cho ${replacement.email}!`, 'success', replacement.email)
+        } else {
+          loginError = loginRes.error || 'đăng nhập không trả token'
+        }
+      } catch (err: any) {
+        loginError = err?.message || String(err)
+      } finally {
+        if (loginSession) {
+          await BrowserPool.safeClose(loginSession.browser, loginSession.context)
+        }
+      }
+      if (loginError) {
+        record.error = loginError
+        entry.attempts++
+        persist()
+        const giveUp = entry.attempts >= MAX_SWAP_ATTEMPTS
+        await fail(
+          `${replacement.email} đã join nhưng chưa lấy được token: ${loginError}` +
+            (giveUp ? ' • cần đăng nhập tay' : ' • sẽ thử lại'),
+          replacement.email
+        )
+        return giveUp
+      }
+    }
+
+    // Đăng nhập lại cũng chỉ ra session web nên không thử lại, báo để xử lý tay.
+    if (replacement.tokens?.webOnly) {
+      await fail(`${replacement.email} dính phone verify, chỉ có session web, không đẩy được lên proxy.`, replacement.email)
+      return true
+    }
+
+    if (autoSyncNineRouter || autoSyncCliProxyApi) {
+      await syncSwappedSeatToLocalProxies({
+        replacement,
+        record,
+        detectedNineRouter,
+        detectedCliProxy,
+        autoSyncNineRouter,
+        autoSyncCliProxyApi,
+        removeKickedFromProxies: false,
+        emit
+      })
+      if (record.syncedCliProxyApi === false || record.syncedNineRouter === false) {
+        await fail(`Đổi seat xong nhưng chưa đẩy được ${replacement.email} lên proxy.`, replacement.email)
+        return true
+      }
+    }
+    if (seatReadyListener && replacement.tokens?.accessToken && !replacement.tokens.webOnly) {
+      await Promise.resolve(
+        seatReadyListener({
+          email: replacement.email,
+          workspaceId,
+          kickedEmail: entry.kickedEmail || undefined
+        })
+      ).catch((err) => {
+        console.warn('[WorkspaceRotate] seatReadyListener error:', err?.message || err)
+      })
+    }
+    await succeed(
+      entry,
+      entry.kickedEmail
+        ? `✅ Đổi seat thành công: ${entry.kickedEmail} → ${replacement.email}`
+        : `✅ Đã lấp seat trống: ${replacement.email}`
+    )
+    return true
+  }
+
+  // A. Làm nốt các seat còn dang dở từ chu kỳ trước
+  for (const entry of [...pending]) {
+    if (rotateCancelled) break
+    if (memberEmails.has(entry.kickedEmail.toLowerCase())) {
+      drop(entry) // chưa kick được, hoặc đã được thêm lại
+      usedReplacementEmails.delete(entry.replacementEmail?.toLowerCase() || '')
+      continue
+    }
+    if (Date.now() - new Date(entry.createdAt).getTime() > PENDING_SWAP_TTL_MS) {
+      await fail(`${seatName(entry)}: quá 24 giờ chưa lấp được, cần xử lý tay.`, entry.kickedEmail || undefined)
+      drop(entry)
+      continue
+    }
+    const record: WorkspaceSwapRecord = {
+      kickedEmail: entry.kickedEmail,
+      kickedReason: entry.kickedReason,
+      kicked: Boolean(entry.kickedEmail),
+      invited: false,
+      joined: false,
+      reloggedIn: false
+    }
+    if (await completeSwap(entry, record)) drop(entry)
+    else persist()
+    swaps.push(record)
+  }
+
+  // B. Quét quota. Bỏ qua Owner và acc đang được đưa vào seat
+  const pendingReplacements = new Set(pending.map((p) => p.replacementEmail?.toLowerCase()))
+  const nonOwnerMembers = overview.members.filter(
+    (m) =>
+      m.email.toLowerCase() !== owner.email.toLowerCase() &&
+      !m.role.toLowerCase().includes('owner') &&
+      !pendingReplacements.has(m.email.toLowerCase())
+  )
+  const proxyReported = new Set((options.proxyQuotaEmails || []).map((e) => e.toLowerCase()))
+
+  let checkedMembers = 0
+  const exhaustedMembers: Array<{ id: string; email: string; reason: string }> = []
+
+  for (const member of nonOwnerMembers) {
+    if (rotateCancelled) break
+    const vaultAcc = vaultByEmail.get(member.email.toLowerCase())
+    if (!vaultAcc?.tokens?.accessToken) {
+      await fail(`Không check được quota cho ${member.email}: chưa lưu token trong Vault`, member.email)
+      continue
+    }
+
+    checkedMembers++
+    emit(`Đang check quota thành viên ${member.email}...`, 'info', member.email)
+    const quota = await fetchAccountQuota(vaultAcc.tokens.accessToken, workspaceId)
+    vaultAcc.quota = quota
+    if (quota.planType) vaultAcc.planType = quota.planType
+    vaultAcc.updatedAt = new Date().toISOString()
+    await vault.upsert(vaultAcc)
+
+    if (quota.error) {
+      await fail(`Không check được quota cho ${member.email}: ${quota.error}`, member.email)
+      continue
+    }
+
+    const maxUsed = getMaxQuotaUsedPercent(quota)
+    const source = proxyReported.has(member.email.toLowerCase())
+      ? autoSyncCliProxyApi
+        ? 'CPA báo, đã xác nhận: '
+        : 'Phát hiện sớm, đã xác nhận: '
+      : ''
+    if (isQuotaExhausted(quota, threshold)) {
+      const reason = `${source}Hết quota (${maxUsed}% >= ngưỡng ${threshold}%)`
+      emit(`Phát hiện ${member.email} ${reason}`, 'error', member.email)
+      exhaustedMembers.push({ id: member.id, email: member.email, reason })
+    } else {
+      const note = source
+        ? `${autoSyncCliProxyApi ? 'CPA' : 'Codex'} báo hết quota nhưng quota thật chưa tới ngưỡng, không đổi`
+        : 'vẫn còn quota'
+      emit(`${member.email} ${note} (đã dùng ${maxUsed >= 0 ? maxUsed : 0}%)`, 'info', member.email)
+    }
+  }
+
+  // C. Đổi seat
+  for (const ex of exhaustedMembers) {
+    if (rotateCancelled) {
+      emit('Đã dừng chu kỳ đổi Seat theo yêu cầu người dùng.', 'info')
+      break
+    }
+    const record: WorkspaceSwapRecord = {
+      kickedEmail: ex.email,
+      kickedReason: ex.reason,
+      kicked: false,
+      invited: false,
+      joined: false,
+      reloggedIn: false
+    }
+    swaps.push(record)
+
+    const replacement = await chooseReplacement([])
+    if (!replacement) {
+      record.error = 'Không còn tài khoản dự phòng nào đủ điều kiện trong Pool/Vault để thay thế.'
+      await fail(`${ex.email}: ${record.error}`, ex.email)
+      continue
+    }
+    record.replacementEmail = replacement.email
+
+    const vacancies = emptySeatClaims()
+    const entry: PendingSwap = {
+      workspaceId,
+      kickedEmail: ex.email,
+      kickedReason: ex.reason,
+      replacementEmail: replacement.email,
+      targetSeatCount: seatCount + vacancies,
+      joined: false,
+      attempts: 0,
+      failedReplacements: [],
+      createdAt: new Date().toISOString()
+    }
+    // Ghi trước khi kick: nếu process chết giữa chừng thì chu kỳ sau vẫn biết để làm tiếp
+    pending.push(entry)
+    persist()
+
+    try {
+      emit(`Đang Auto-Kick ${ex.email} khỏi Workspace...`, 'info', ex.email)
+      await removeWorkspaceMember(ownerToken, workspaceId, ex.id)
+    } catch (err: any) {
+      // Hết giờ chờ không có nghĩa là chưa kick: OpenAI có thể đã xoá xong, phải đọc lại danh sách
+      if (!(await seesMembership(ex.email, false).catch(() => false))) {
+        // Giữ lượt đổi: bước A chu kỳ sau sẽ làm tiếp nếu acc đã rời, bỏ nếu vẫn còn
+        record.error = `Kick thất bại: ${err?.message || String(err)}`
+        await fail(`Lỗi kick ${ex.email}: ${record.error} • chu kỳ sau kiểm tra lại`, ex.email)
+        continue
+      }
+    }
+    record.kicked = true
+    inWorkspaceEmails.delete(ex.email.toLowerCase())
+    memberEmails.delete(ex.email.toLowerCase())
+    usedReplacementEmails.add(ex.email.toLowerCase())
+    seatCount--
+    const kickedVaultAcc = vaultByEmail.get(ex.email.toLowerCase())
+    if (kickedVaultAcc) {
+      kickedVaultAcc.planType = 'free'
+      kickedVaultAcc.chatgptAccountId = undefined
+      kickedVaultAcc.updatedAt = new Date().toISOString()
+      await vault.upsert(kickedVaultAcc)
+    }
+    emit(`Đã kick ${ex.email} khỏi Workspace thành công.`, 'success', ex.email)
+
+    if (await completeSwap(entry, record)) drop(entry)
+    else persist()
+  }
+
+  // D. Lấp seat đang trống mà không lượt nào giữ (kick tay, acc tự rời, lượt cũ bị bỏ)
+  if (overview.seatsEntitled === undefined) {
+    await fail('Không đọc được số seat đã mua nên chưa kiểm tra được seat trống.')
+  } else {
+    let empty = overview.seatsEntitled - seatCount - emptySeatClaims()
+    while (empty-- > 0 && !rotateCancelled) {
+      const entry: PendingSwap = {
+        workspaceId,
+        kickedEmail: '',
+        kickedReason: 'Seat đang trống',
+        targetSeatCount: seatCount + emptySeatClaims() + 1,
+        joined: false,
+        attempts: 0,
+        failedReplacements: [],
+        createdAt: new Date().toISOString()
+      }
+      pending.push(entry)
+      persist()
+      const record: WorkspaceSwapRecord = {
+        kickedEmail: '',
+        kickedReason: entry.kickedReason,
+        kicked: false,
+        invited: false,
+        joined: false,
+        reloggedIn: false
+      }
+      swaps.push(record)
+      if (await completeSwap(entry, record)) drop(entry)
+      else persist()
+    }
+  }
+
+  const unfinished = pending.length
+  if (swaps.length === 0 && unfinished === 0) {
+    emit(`Hoàn tất quét ${checkedMembers} thành viên: không có seat nào cần đổi.`, 'success')
+  } else {
+    emit(
+      `Hoàn tất chu kỳ Auto-Rotate: ${exhaustedMembers.length} seat hết quota, ${unfinished} seat còn dang dở.`,
+      unfinished > 0 ? 'error' : 'success'
+    )
+  }
+
+  return {
+    success: true,
+    checkedMembers,
+    exhaustedCount: exhaustedMembers.length,
+    swaps,
+    workspaceEmails: [...inWorkspaceEmails]
+  }
+}
+
+interface PersistedWorkspaceMonitorState {
+  running: boolean
+  options?: WorkspaceRotateOptions & { intervalMinutes?: number }
+  lastRunAt?: string
+  lastSummary?: string
+}
+
+export class WorkspaceAutoRotateMonitor {
+  private timer: NodeJS.Timeout | null = null
+  private proxyTimer: NodeJS.Timeout | null = null
+  private isExecuting = false
+  private queuedTriggerEmails: Set<string> | null = null
+  private activeOptions?: WorkspaceRotateOptions & { intervalMinutes?: number }
+  private workspaceEmails?: Set<string>
+  private proxyTriggeredAt = new Map<string, number>()
+  private status: WorkspaceMonitorStatus & {
+    options?: WorkspaceRotateOptions & { intervalMinutes?: number }
+  } = {
+    running: false,
+    intervalMinutes: 15,
+    quotaThresholdPercent: 95
+  }
+
+  constructor(
+    private deps: {
+      run?: typeof runWorkspaceAutoRotateOnce
+      listProxyCredentials?: typeof listCliProxyRuntimeCredentials
+    } = {}
+  ) {}
+
+  private getStateFilePath(): string {
+    return path.join(getAppDataDir(), 'workspace-monitor.json')
+  }
+
+  private persistState(running: boolean): void {
+    try {
+      const filePath = this.getStateFilePath()
+      const dir = path.dirname(filePath)
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true })
+      }
+      const payload: PersistedWorkspaceMonitorState = {
+        running,
+        options: this.activeOptions,
+        lastRunAt: this.status.lastRunAt,
+        lastSummary: this.status.lastSummary
+      }
+      fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf-8')
+    } catch (err) {
+      console.warn('[WorkspaceMonitor] Failed to persist monitor state:', err)
+    }
+  }
+
+  public restoreFromDisk(): WorkspaceMonitorStatus {
+    try {
+      const filePath = this.getStateFilePath()
+      if (!fs.existsSync(filePath)) return this.getStatus()
+      const raw = fs.readFileSync(filePath, 'utf-8')
+      const parsed = JSON.parse(raw) as PersistedWorkspaceMonitorState
+      if (parsed.options) {
+        this.activeOptions = parsed.options
+      }
+      if (parsed.lastRunAt) this.status.lastRunAt = parsed.lastRunAt
+      if (parsed.lastSummary) this.status.lastSummary = parsed.lastSummary
+      if (parsed.running && parsed.options?.ownerAccountId) {
+        console.log(
+          `[WorkspaceMonitor] Khôi phục tiến trình Auto-Rotate Seat định kỳ mỗi ${parsed.options.intervalMinutes || 15} phút (Owner: ${parsed.options.ownerAccountId})`
+        )
+        return this.start(parsed.options, { skipImmediateTick: true })
+      }
+    } catch (err) {
+      console.warn('[WorkspaceMonitor] Failed to restore monitor state:', err)
+    }
+    return this.getStatus()
+  }
+
+  public getOwnerAccountId(): string | undefined {
+    return this.activeOptions?.ownerAccountId || this.status.ownerAccountId
+  }
+
+  public getStatus(): WorkspaceMonitorStatus & {
+    options?: WorkspaceRotateOptions & { intervalMinutes?: number }
+  } {
+    return {
+      ...this.status,
+      options: this.activeOptions ? { ...this.activeOptions } : undefined
+    }
+  }
+
+  public start(
+    options: WorkspaceRotateOptions & { intervalMinutes?: number },
+    control?: { skipImmediateTick?: boolean }
+  ): WorkspaceMonitorStatus {
+    this.stop({ persist: false })
+    const intervalMinutes = Math.max(2, Math.min(240, options.intervalMinutes || 15))
+    this.activeOptions = { ...options, intervalMinutes }
+    this.workspaceEmails = undefined
+    this.proxyTriggeredAt.clear()
+    this.status = {
+      running: true,
+      intervalMinutes,
+      ownerAccountId: options.ownerAccountId,
+      workspaceAccountId: options.workspaceAccountId,
+      quotaThresholdPercent: options.quotaThresholdPercent ?? 95,
+      lastRunAt: this.status.lastRunAt,
+      lastSummary: this.status.lastSummary
+    }
+    this.persistState(true)
+
+    if (!control?.skipImmediateTick) {
+      this.tick().catch(() => {})
+    }
+    this.timer = setInterval(() => {
+      this.tick().catch(() => {})
+    }, intervalMinutes * 60 * 1000)
+    if (resolveProxySyncFlags(options).autoSyncCliProxyApi) {
+      this.proxyTimer = setInterval(() => {
+        this.pollProxyQuota().catch(() => {})
+      }, PROXY_POLL_MS)
+    }
+
+    return this.getStatus()
+  }
+
+  public stop(control?: { persist?: boolean }): WorkspaceMonitorStatus {
+    if (this.timer) {
+      clearInterval(this.timer)
+      this.timer = null
+    }
+    if (this.proxyTimer) {
+      clearInterval(this.proxyTimer)
+      this.proxyTimer = null
+    }
+    this.queuedTriggerEmails = null
+    this.status.running = false
+    if (control?.persist !== false) {
+      this.persistState(false)
+    }
+    return this.getStatus()
+  }
+
+  /** Trả về false nếu chu kỳ không chạy được vì đang bận */
+  private async tick(proxyQuotaEmails: string[] = []): Promise<boolean> {
+    const options = this.activeOptions
+    if (this.isExecuting || !this.status.running || !options) return false
+    this.isExecuting = true
+    try {
+      const run = this.deps.run || runWorkspaceAutoRotateOnce
+      const res = await run(proxyQuotaEmails.length > 0 ? { ...options, proxyQuotaEmails } : options)
+      if (res.busy) return false
+      if (res.workspaceEmails) this.workspaceEmails = new Set(res.workspaceEmails)
+      this.status.lastRunAt = new Date().toISOString()
+      this.status.lastSummary = res.success
+        ? `Quét ${res.checkedMembers} TV • Hết quota: ${res.exhaustedCount} • Đã đổi: ${res.swaps.filter((s) => s.invited).length}`
+        : `Lỗi: ${res.error}`
+      this.persistState(this.status.running)
+      return true
+    } finally {
+      this.isExecuting = false
+      if (this.queuedTriggerEmails && this.status.running) {
+        const queued = [...this.queuedTriggerEmails]
+        this.queuedTriggerEmails = null
+        setTimeout(() => {
+          this.tick(queued).catch(() => {})
+        }, 0)
+      }
+    }
+  }
+
+  /** CPA không tự đẩy sự kiện ra ngoài nên phải hỏi định kỳ xem seat nào đang bị chặn vì quota. */
+  public async pollProxyQuota(now = Date.now()): Promise<void> {
+    if (!this.status.running || this.isExecuting) return
+    if (this.activeOptions && !resolveProxySyncFlags(this.activeOptions).autoSyncCliProxyApi) return
+    const list = this.deps.listProxyCredentials || listCliProxyRuntimeCredentials
+    const settings = await settingsManager.get()
+    const { available, credentials, error } = await list(settings.cliProxyAuthDir)
+    if (!available) {
+      await sendSeatAlert(`Không đọc được trạng thái CLIProxyAPI nên trigger sớm không hoạt động: ${error}`)
+      return
+    }
+    const emails = [
+      ...new Set(credentials.filter((c) => c.quotaExceeded).map((c) => c.email.toLowerCase()))
+    ].filter(
+      (email) =>
+        (!this.workspaceEmails || this.workspaceEmails.has(email)) &&
+        now - (this.proxyTriggeredAt.get(email) ?? 0) >= PROXY_RETRIGGER_MS
+    )
+    if (emails.length === 0 || this.isExecuting) return
+    for (const email of emails) this.proxyTriggeredAt.set(email, now)
+    console.log(`[WorkspaceMonitor] CPA báo ${emails.length} acc hết quota, chạy chu kỳ đổi seat ngay`)
+    // Bị bận (ví dụ đang chạy tay) thì bỏ đánh dấu để lần hỏi sau thử lại
+    if (!(await this.tick(emails))) {
+      for (const email of emails) this.proxyTriggeredAt.delete(email)
+    }
+  }
+
+  public triggerNow(proxyQuotaEmails: string[] = []): void {
+    // Acc ngoài Workspace hết quota thì không có seat nào để đổi.
+    const members = proxyQuotaEmails.filter(
+      (email) => !this.workspaceEmails || this.workspaceEmails.has(email.toLowerCase())
+    )
+    if (proxyQuotaEmails.length > 0 && members.length === 0) return
+    if (!this.status.running || !this.activeOptions) return
+    if (this.isExecuting) {
+      if (!this.queuedTriggerEmails) this.queuedTriggerEmails = new Set<string>()
+      for (const email of members) this.queuedTriggerEmails.add(email)
+      return
+    }
+    this.tick(members).catch(() => {})
+  }
+}
+
+export const workspaceAutoRotateMonitor = new WorkspaceAutoRotateMonitor()
