@@ -26,6 +26,7 @@ export interface WorkspaceInfo {
   name?: string
   planType?: string
   seatsEntitled?: number
+  seatsOnHold?: number
   seatsInUse: number
   seatsAvailable?: number
   members: WorkspaceMember[]
@@ -221,20 +222,48 @@ export async function getWorkspaceOverview(
   ])
 
   const seatsInUse = membersRes.items.length + invitesRes.items.length
-  // Lời mời không chỉ định loại seat nên chỉ tính seat "default" đã trả tiền và chưa bị lên lịch bỏ,
-  // tránh tự mời lố làm phát sinh phí.
-  const defaultSeats = subRes?.seat_capacity?.find?.((s: any) => s?.type === 'default')
+  // Lời mời không chỉ định loại seat nên chỉ tính seat "default" đã trả tiền, chưa bị lên lịch bỏ
+  // và không bị OpenAI giữ (on_hold / held), tránh tự mời lố hoặc loop khi Workspace không còn seat trống.
+  const defaultSeats = subRes?.seat_capacity?.find?.(
+    (s: any) => s?.type === 'default' || s?.type === 'standard'
+  )
+  const explicitHoldCandidates = [
+    defaultSeats?.on_hold,
+    defaultSeats?.held,
+    defaultSeats?.seats_on_hold,
+    defaultSeats?.pending_hold,
+    Array.isArray(defaultSeats?.holds) ? defaultSeats.holds.length : undefined,
+    subRes?.seats_on_hold,
+    subRes?.on_hold_seats
+  ]
+    .map((v) => Number(v))
+    .filter((n) => Number.isFinite(n) && n > 0)
+  const explicitHold = explicitHoldCandidates.length > 0 ? Math.max(...explicitHoldCandidates) : 0
+
+  const paidNet = defaultSeats
+    ? Number(defaultSeats.paid) - Number(defaultSeats.pending_unoccupied_removal || 0)
+    : NaN
+  const assignedRaw = Number(defaultSeats?.assigned ?? defaultSeats?.occupied ?? defaultSeats?.in_use)
+  const availableRaw = Number(defaultSeats?.available)
+  const impliedHold =
+    Number.isFinite(paidNet) && Number.isFinite(assignedRaw) && Number.isFinite(availableRaw)
+      ? Math.max(0, paidNet - assignedRaw - availableRaw)
+      : 0
+  const seatsOnHold = Math.max(explicitHold, impliedHold)
+
   const seatsEntitledRaw = Number(
     defaultSeats
-      ? defaultSeats.paid - (defaultSeats.pending_unoccupied_removal || 0)
-      : subRes?.seats_entitled ?? subRes?.seats_in_use_limit ?? subRes?.seat_limit
+      ? paidNet - seatsOnHold
+      : (subRes?.seats_entitled ?? subRes?.seats_in_use_limit ?? subRes?.seat_limit) - seatsOnHold
   )
-  const seatsEntitled = Number.isFinite(seatsEntitledRaw) && seatsEntitledRaw > 0 ? seatsEntitledRaw : undefined
+  const seatsEntitled =
+    Number.isFinite(seatsEntitledRaw) && seatsEntitledRaw >= 0 ? seatsEntitledRaw : undefined
 
   return {
     accountId,
     planType: subRes?.plan_type || 'team',
     seatsEntitled,
+    seatsOnHold: seatsOnHold > 0 ? seatsOnHold : undefined,
     seatsInUse,
     seatsAvailable: seatsEntitled !== undefined ? Math.max(0, seatsEntitled - seatsInUse) : undefined,
     members: membersRes.items,

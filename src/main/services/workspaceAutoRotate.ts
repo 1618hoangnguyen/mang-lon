@@ -673,6 +673,20 @@ async function runRotateCycle(
   } catch (err: any) {
     return abort(`Lỗi đọc Workspace: ${err?.message || String(err)}`, owner.email)
   }
+  const seatsOnHold = overview.seatsOnHold || 0
+  let workspaceSeatBlocked =
+    seatsOnHold > 0 &&
+    overview.seatsEntitled !== undefined &&
+    overview.members.length >= overview.seatsEntitled
+  emit(
+    `Workspace: ${overview.members.length} thành viên, ${overview.invites.length} lời mời` +
+      (overview.seatsEntitled !== undefined
+        ? ` • Seat khả dụng: ${overview.seatsAvailable ?? 0}/${overview.seatsEntitled}`
+        : '') +
+      (seatsOnHold > 0 ? ` • Đang bị OpenAI giữ (On hold): ${seatsOnHold}` : ''),
+    seatsOnHold > 0 ? 'error' : 'info',
+    owner.email
+  )
 
   const allVaultAccounts = await vault.list()
   const vaultByEmail = new Map<string, Account>()
@@ -915,12 +929,26 @@ async function runRotateCycle(
     if (replacement && memberEmails.has(replacement.email.toLowerCase())) entry.joined = true
 
     if (!entry.joined) {
+      if (workspaceSeatBlocked) {
+        record.error =
+          `Workspace đang có ${seatsOnHold || 1} seat bị OpenAI giữ (On hold), 0 seat trống — tạm hoãn chờ OpenAI nhả seat.`
+        await fail(`${seatName(entry)}: ${record.error}`, entry.kickedEmail || undefined)
+        return false
+      }
       if (replacement && inWorkspaceEmails.has(replacement.email.toLowerCase())) {
         record.invited = true
       } else {
         if (seatCount >= entry.targetSeatCount) {
           emit(`${seatName(entry)} đã được lấp bằng cách khác, bỏ qua.`, 'info', entry.kickedEmail || undefined)
           return true
+        }
+        if (overview.seatsEntitled !== undefined && seatCount >= overview.seatsEntitled) {
+          record.error =
+            seatsOnHold > 0
+              ? `Workspace đang có ${seatsOnHold} seat bị OpenAI giữ (On hold), 0 seat trống — tạm hoãn chờ OpenAI nhả seat.`
+              : `Workspace đã đủ ${overview.seatsEntitled}/${overview.seatsEntitled} seat, không còn seat trống để mời thêm.`
+          await fail(`${seatName(entry)}: ${record.error}`, entry.kickedEmail || undefined)
+          return false
         }
         if (!replacement) {
           const picked = await chooseReplacement(entry.failedReplacements)
@@ -997,6 +1025,7 @@ async function runRotateCycle(
 
         let joinSession: any
         let joinError = ''
+        let joinSeatFilled = false
         try {
           joinSession = await BrowserPool.createSession({ headless: !options.headed, channel })
           const joinRes = await runWorkspaceJoinFlow(
@@ -1007,7 +1036,10 @@ async function runRotateCycle(
             (step) => emit(step, 'info', replacement!.email),
             mail.link
           )
-          if (!joinRes.success) joinError = joinRes.error || 'không rõ lý do'
+          if (!joinRes.success) {
+            joinError = joinRes.error || 'không rõ lý do'
+            joinSeatFilled = Boolean(joinRes.seatFilled)
+          }
           joined = await hasJoined(replacement.email)
         } catch (err: any) {
           joinError = err?.message || String(err)
@@ -1017,6 +1049,26 @@ async function runRotateCycle(
           }
         }
         if (!joined) {
+          if (joinSeatFilled) {
+            workspaceSeatBlocked = true
+            try {
+              await revokeWorkspaceInvite(ownerToken, workspaceId, replacement.email)
+              inWorkspaceEmails.delete(replacement.email.toLowerCase())
+              seatCount--
+            } catch {
+              // Bỏ qua nếu lời mời đã bị tiêu thụ
+            }
+            entry.replacementEmail = undefined
+            entry.invitedAt = undefined
+            entry.attempts = 0
+            persist()
+            record.error = joinError
+            await fail(
+              `Tạm dừng đổi seat vì OpenAI báo hết chỗ / seat đang On hold (${replacement.email}): ${joinError}`,
+              replacement.email
+            )
+            return false
+          }
           record.error = joinError || 'đã mở link mời nhưng acc chưa có trong Workspace'
           await recordFailure(entry, `Auto-Join ${replacement.email} chưa xong: ${record.error}`, true)
           return false
@@ -1430,6 +1482,14 @@ async function runRotateCycle(
       emit('Đã dừng chu kỳ đổi Seat theo yêu cầu người dùng.', 'info')
       break
     }
+    if (workspaceSeatBlocked) {
+      emit(
+        `Tạm hoãn kick ${ex.email} vì Workspace đang có seat bị OpenAI giữ (On hold) / hết chỗ trống.`,
+        'error',
+        ex.email
+      )
+      break
+    }
     const record: WorkspaceSwapRecord = {
       kickedEmail: ex.email,
       kickedReason: ex.reason,
@@ -1504,7 +1564,9 @@ async function runRotateCycle(
   }
 
   // D. Lấp seat đang trống mà không lượt nào giữ (kick tay, acc tự rời, lượt cũ bị bỏ)
-  if (overview.seatsEntitled === undefined) {
+  if (workspaceSeatBlocked) {
+    // Workspace đang bị On hold / báo hết chỗ -> không mở thêm swap mới trong chu kỳ này
+  } else if (overview.seatsEntitled === undefined) {
     await fail('Không đọc được số seat đã mua nên chưa kiểm tra được seat trống.')
   } else {
     let empty = overview.seatsEntitled - seatCount - emptySeatClaims()

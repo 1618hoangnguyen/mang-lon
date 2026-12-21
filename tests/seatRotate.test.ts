@@ -10,8 +10,10 @@ const world = vi.hoisted(() => ({
   quota: {} as Record<string, any>,
   inviteError: '',
   joinError: '',
+  joinSeatFilled: false,
   autoAdd: false,
   seats: 2 as number | undefined,
+  seatsOnHold: 0,
   kickError: '',
   kickRemoves: true,
   listFailsAfterKick: false,
@@ -47,7 +49,16 @@ vi.mock('../src/main/services/workspaceClient', () => ({
   resolveWorkspaceAccountId: async () => 'ws',
   getWorkspaceOverview: async () => {
     if (world.listError) throw new Error(world.listError)
-    return { members: [...world.members], invites: [...world.invites], seatsEntitled: world.seats }
+    const seatsInUse = world.members.length + world.invites.length
+    return {
+      members: [...world.members],
+      invites: [...world.invites],
+      seatsEntitled: world.seats,
+      seatsOnHold: world.seatsOnHold > 0 ? world.seatsOnHold : undefined,
+      seatsInUse,
+      seatsAvailable:
+        world.seats !== undefined ? Math.max(0, world.seats - seatsInUse) : undefined
+    }
   },
   removeWorkspaceMember: async (_t: string, _w: string, id: string) => {
     world.kicked.push(world.members.find((m) => m.id === id).email)
@@ -81,7 +92,9 @@ vi.mock('../src/main/automation/browserPool', () => ({
 vi.mock('../src/main/automation/workspaceJoinFlow', () => ({
   runWorkspaceJoinFlow: async (_page: unknown, email: string, _p: string, _t: string, _s: unknown, link: string) => {
     world.joinLinks.push(link)
-    if (world.joinError) return { success: false, error: world.joinError }
+    if (world.joinError) {
+      return { success: false, error: world.joinError, seatFilled: world.joinSeatFilled }
+    }
     world.invites = world.invites.filter((i) => i.emailAddress !== email)
     world.members.push({ id: `m-${email}`, email, role: 'standard-user' })
     return { success: true }
@@ -163,8 +176,10 @@ beforeEach(() => {
   world.quota = { old: usage(99) }
   world.inviteError = ''
   world.joinError = ''
+  world.joinSeatFilled = false
   world.autoAdd = false
   world.seats = 2
+  world.seatsOnHold = 0
   world.kickError = ''
   world.kickRemoves = true
   world.listFailsAfterKick = false
@@ -702,6 +717,53 @@ describe('đổi seat', () => {
     await runWorkspaceAutoRotateOnce(options)
     expect(world.invited).toEqual(['new1@x.com', 'new2@x.com'])
     expect(loadPendingSwaps()).toEqual([])
+  })
+
+  it('tính trừ seat đang bị OpenAI On hold trong getWorkspaceOverview và tạm hoãn mời khi Available = 0', async () => {
+    const { getWorkspaceOverview } = await vi.importActual<any>('../src/main/services/workspaceClient')
+    const original = globalThis.fetch
+    const reply = (body: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) })
+    globalThis.fetch = vi.fn(async (url: string) => {
+      if (url.includes('/subscriptions')) {
+        return reply({
+          seats_entitled: 2,
+          seat_capacity: [{ type: 'default', paid: 2, assigned: 1, available: 0, on_hold: 1 }]
+        })
+      }
+      if (url.includes('/users?')) {
+        return reply({ items: [{ id: 'm-owner', email: 'owner@x.com', role: 'account-owner' }] })
+      }
+      return reply({ items: [] })
+    }) as any
+    const overview = await getWorkspaceOverview('t', 'ws')
+    globalThis.fetch = original
+    expect(overview.seatsOnHold).toBe(1)
+    expect(overview.seatsEntitled).toBe(1)
+    expect(overview.seatsAvailable).toBe(0)
+
+    // Khi seatsOnHold = 1 và seatsEntitled = 1 (chỉ còn Owner): không mời thêm và không mở trình duyệt
+    world.members = world.members.filter((m) => m.email === 'owner@x.com')
+    world.seats = 1
+    world.seatsOnHold = 1
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.invited).toEqual([])
+    expect(world.joinLinks).toEqual([])
+  })
+
+  it('khi trang /accept-invite báo seatFilled (Your requested seat has been filled) thì thu hồi lời mời và không đốt acc dự phòng', async () => {
+    world.members = world.members.filter((m) => m.email === 'owner@x.com')
+    world.joinError = 'Workspace không còn seat trống (Your requested seat has been filled)'
+    world.joinSeatFilled = true
+    await runWorkspaceAutoRotateOnce(options)
+
+    expect(world.invited).toEqual(['new1@x.com'])
+    expect(world.revoked).toEqual(['new1@x.com'])
+    const swaps = loadPendingSwaps()
+    expect(swaps).toHaveLength(1)
+    expect(swaps[0].replacementEmail).toBeUndefined()
+    expect(swaps[0].failedReplacements).toEqual([])
+    expect(swaps[0].attempts).toBe(0)
+    expect(world.alerts.join()).toContain('On hold')
   })
 })
 

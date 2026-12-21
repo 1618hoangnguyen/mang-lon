@@ -179,4 +179,27 @@ describe('acceptInviteOnPage: xử lý trang /accept-invite', () => {
     expect(res.success).toBe(false)
     expect(res.error).toContain('sau 3 lần Try again')
   })
+
+  it('nhận diện ngay Your requested seat has been filled (On hold) và không bấm nhầm nút Send a request', async () => {
+    const { page } = makeMockPage([
+      {
+        url: 'https://chatgpt.com/accept-invite?id=1',
+        body: 'ChatGPT Your requested seat has been filled Send a request to the owner to join the workspace Back to ChatGPT'
+      }
+    ])
+    const clickSpy = vi.spyOn(BrowserPool, 'clickFirstVisible').mockResolvedValue(true)
+    const res = await acceptInviteOnPage(page, 'a@x.com', link, undefined, {
+      settleMs: 0,
+      initialWaitMs: 0,
+      pollMs: 1,
+      afterClickMs: 0,
+      afterTryAgainMs: 1,
+      timeoutMs: 2000
+    })
+    expect(clickSpy).not.toHaveBeenCalled()
+    clickSpy.mockRestore()
+    expect(res.success).toBe(false)
+    expect(res.seatFilled).toBe(true)
+    expect(res.error).toContain('Your requested seat has been filled')
+  })
 })

@@ -14,6 +14,8 @@ import { describePage } from './loginFlow'
 export interface WorkspaceJoinResult {
   success: boolean
   email: string
+  /** OpenAI báo Workspace không còn seat trống (vd: Your requested seat has been filled / On hold) */
+  seatFilled?: boolean
   error?: string
 }
 
@@ -22,7 +24,7 @@ const ACCEPT_INVITE_BUTTONS = [
   'button:has-text("Accept invitation")',
   'button:has-text("Join workspace")',
   'button:has-text("Join team")',
-  'button:has-text("Join")',
+  'button:has-text("Join now")',
   'button:has-text("Accept")',
   'button:has-text("Chấp nhận lời mời")',
   'button:has-text("Tham gia")',
@@ -114,7 +116,23 @@ export async function acceptInviteOnPage(
       return { success: true, email }
     }
 
-    // 1. Đang quay spinner "Joining workspace…" -> kiên nhẫn chờ, không đóng trình duyệt
+    // 1. OpenAI báo seat đã đầy / đang bị giữ (On hold) -> dừng ngay, không bấm nhầm "Send a request to the owner to join"
+    const isSeatFilled =
+      bodyText.includes('requested seat has been filled') ||
+      bodyText.includes('seat has been filled') ||
+      bodyText.includes('no available seats') ||
+      bodyText.includes('no seats available') ||
+      bodyText.includes('send a request to the owner to join')
+    if (isSeatFilled) {
+      return {
+        success: false,
+        email,
+        seatFilled: true,
+        error: `Workspace không còn seat trống (OpenAI báo: Your requested seat has been filled / seat đang bị giữ On hold): ${await describePage(page)}`
+      }
+    }
+
+    // 2. Đang quay spinner "Joining workspace…" -> kiên nhẫn chờ, không đóng trình duyệt
     const isJoiningSpinner =
       bodyText.includes('joining workspace') ||
       bodyText.includes('accepting invite') ||
