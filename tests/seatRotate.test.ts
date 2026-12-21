@@ -117,8 +117,11 @@ function usage(percent: number) {
 
 import {
   clearSeatReloginCooldowns,
+  computeQuotaCooldownUntil,
+  isCachedQuotaStillExhausted,
   runWorkspaceAutoRotateOnce,
   rankReplacementCandidates,
+  rankRecyclableCandidates,
   setWorkspaceSeatReadyListener,
   WorkspaceAutoRotateMonitor,
   rotateTimings
@@ -489,6 +492,167 @@ describe('đổi seat', () => {
       }
     )
     expect(ranked.map((a) => a.id)).toEqual(['c'])
+  })
+
+  it('quota cũ đã qua resetAt được xem là đã hồi và xoay vòng theo thứ tự acc cũ nhất trước', () => {
+    const nowMs = Date.UTC(2026, 11, 21, 10, 0, 0)
+    const pastResetSec = Math.floor((nowMs - 2 * 3600 * 1000) / 1000)
+    const futureResetSec = Math.floor((nowMs + 2 * 3600 * 1000) / 1000)
+
+    const accFirst = account('first', {
+      lastKickedAt: new Date(nowMs - 12 * 3600 * 1000).toISOString(),
+      quota: {
+        limitReached: true,
+        checkedAt: new Date(nowMs - 12 * 3600 * 1000).toISOString(),
+        primary: { usedPercent: 95, resetAt: pastResetSec },
+        secondary: { usedPercent: 20, resetAt: futureResetSec }
+      }
+    })
+    const accSecond = account('second', {
+      lastKickedAt: new Date(nowMs - 8 * 3600 * 1000).toISOString(),
+      quota: {
+        limitReached: false,
+        checkedAt: new Date(nowMs - 8 * 3600 * 1000).toISOString(),
+        primary: { usedPercent: 99, resetAt: pastResetSec },
+        secondary: { usedPercent: 20, resetAt: futureResetSec }
+      }
+    })
+    const accStillHot = account('hot', {
+      lastKickedAt: new Date(nowMs - 1 * 3600 * 1000).toISOString(),
+      quota: {
+        limitReached: false,
+        checkedAt: new Date(nowMs - 1 * 3600 * 1000).toISOString(),
+        primary: { usedPercent: 95, resetAt: futureResetSec }
+      }
+    })
+
+    expect(isCachedQuotaStillExhausted(accFirst.quota, 95, nowMs)).toBe(false)
+    expect(isCachedQuotaStillExhausted(accStillHot.quota, 95, nowMs)).toBe(true)
+
+    const ranked = rankReplacementCandidates([accSecond, accStillHot, accFirst] as any, {
+      inWorkspaceEmails: new Set(),
+      usedReplacementEmails: new Set(),
+      thresholdPercent: 95,
+      preferWithPassword: true,
+      requirePassword: true,
+      nowMs
+    })
+    expect(ranked.map((a) => a.id)).toEqual(['first', 'second'])
+  })
+
+  it('hết lượt Pool (acc cũ bị expired token sau khi kick) tự quay vòng lại acc đầu đã hồi quota', async () => {
+    const oldRefresh1 = new Date(Date.now() - 24 * 3600 * 1000).toISOString()
+    const oldRefresh2 = new Date(Date.now() - 10 * 3600 * 1000).toISOString()
+    world.accounts = [
+      account('owner'),
+      account('old'),
+      account('pool2', {
+        status: 'expired',
+        planType: 'free',
+        tokens: { accessToken: 'dead2', lastRefresh: oldRefresh2 },
+        quota: { limitReached: false, checkedAt: oldRefresh2, error: 'HTTP 401' }
+      }),
+      account('pool1', {
+        status: 'expired',
+        planType: 'free',
+        tokens: { accessToken: 'dead1', lastRefresh: oldRefresh1 },
+        quota: { limitReached: false, checkedAt: oldRefresh1, error: 'HTTP 401' }
+      })
+    ]
+    world.quota = { old: usage(99) }
+
+    const res = await runWorkspaceAutoRotateOnce(options)
+    expect(world.kicked).toEqual(['old@x.com'])
+    expect(world.invited).toEqual(['pool1@x.com'])
+    expect(res.swaps[0]).toMatchObject({
+      kicked: true,
+      invited: true,
+      joined: true,
+      reloggedIn: true,
+      replacementEmail: 'pool1@x.com'
+    })
+    const kickedAcc = world.accounts.find((a) => a.email === 'old@x.com')
+    expect(kickedAcc?.lastKickedAt).toBeTruthy()
+    expect(kickedAcc?.quotaCooldownUntil).toBeTruthy()
+    const recycledAcc = world.accounts.find((a) => a.email === 'pool1@x.com')
+    expect(recycledAcc?.status).toBe('ok')
+    expect(recycledAcc?.quota).toBeUndefined()
+  })
+
+  it('toàn bộ Pool vẫn đang chờ hồi quota (< cooldown) thì không kick sớm và báo thời gian còn lại', async () => {
+    const recentKick = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+    const cooldownFuture = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString()
+    world.accounts = [
+      account('owner'),
+      account('old'),
+      account('pool1', {
+        status: 'expired',
+        planType: 'free',
+        lastKickedAt: recentKick,
+        quotaCooldownUntil: cooldownFuture,
+        tokens: { accessToken: 'dead1', lastRefresh: recentKick }
+      })
+    ]
+    world.quota = { old: usage(99) }
+
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.kicked).toEqual([])
+    expect(world.alerts.join()).toContain('chờ hồi quota')
+    expect(world.alerts.join()).toContain('pool1@x.com')
+  })
+
+  it('computeQuotaCooldownUntil lấy đúng resetAt của cửa sổ chạm ngưỡng và rankRecyclableCandidates ưu tiên acc cũ nhất', () => {
+    const nowMs = Date.UTC(2026, 11, 21, 10, 0, 0)
+    const primaryResetSec = Math.floor((nowMs + 3 * 3600 * 1000) / 1000)
+    const secondaryResetSec = Math.floor((nowMs + 4 * 24 * 3600 * 1000) / 1000)
+
+    const onlyPrimary = computeQuotaCooldownUntil(
+      {
+        limitReached: false,
+        checkedAt: new Date(nowMs).toISOString(),
+        primary: { usedPercent: 96, resetAt: primaryResetSec },
+        secondary: { usedPercent: 30, resetAt: secondaryResetSec }
+      },
+      95,
+      nowMs
+    )
+    expect(Date.parse(onlyPrimary)).toBe(primaryResetSec * 1000 + 2 * 60 * 1000)
+
+    const withSecondary = computeQuotaCooldownUntil(
+      {
+        limitReached: false,
+        checkedAt: new Date(nowMs).toISOString(),
+        primary: { usedPercent: 96, resetAt: primaryResetSec },
+        secondary: { usedPercent: 98, resetAt: secondaryResetSec }
+      },
+      95,
+      nowMs
+    )
+    expect(Date.parse(withSecondary)).toBe(secondaryResetSec * 1000 + 2 * 60 * 1000)
+
+    const rec = rankRecyclableCandidates(
+      [
+        account('b', {
+          status: 'expired',
+          lastKickedAt: new Date(nowMs - 6 * 3600 * 1000).toISOString(),
+          quotaCooldownUntil: new Date(nowMs - 1 * 3600 * 1000).toISOString()
+        }),
+        account('a', {
+          status: 'expired',
+          lastKickedAt: new Date(nowMs - 10 * 3600 * 1000).toISOString(),
+          quotaCooldownUntil: new Date(nowMs - 5 * 3600 * 1000).toISOString()
+        })
+      ] as any,
+      {
+        inWorkspaceEmails: new Set(),
+        usedReplacementEmails: new Set(),
+        thresholdPercent: 95,
+        preferWithPassword: true,
+        requirePassword: true,
+        nowMs
+      }
+    )
+    expect(rec.ready.map((x) => x.id)).toEqual(['a', 'b'])
   })
 })
 

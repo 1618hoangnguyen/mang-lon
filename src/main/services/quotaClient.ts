@@ -439,7 +439,15 @@ export async function checkAccountsQuotaBatch(
       // Đọc lại trước khi lưu: token có thể đã được refresh trong lúc đang check.
       const current = await vault.get(acc.id)
       if (!current) continue
-      current.quota = quota
+      if (quota.error && current.quota && (current.quota.primary || current.quota.secondary)) {
+        current.quota = {
+          ...current.quota,
+          checkedAt: quota.checkedAt,
+          error: quota.error
+        }
+      } else {
+        current.quota = quota
+      }
       if (quota.planType) {
         current.planType = quota.planType
       }

@@ -86,6 +86,8 @@ export const AccountSchema = z.object({
   twoFactorStatus: TwoFactorStatusSchema.default('unknown'),
   last2FaRotatedAt: z.string().optional(),
   quota: AccountQuotaSchema.optional(),
+  lastKickedAt: z.string().optional(),
+  quotaCooldownUntil: z.string().optional(),
   offer: AccountOfferSchema.optional(),
   offers: AccountOffersSchema.optional(),
   status: AccountStatusSchema.default('new'),

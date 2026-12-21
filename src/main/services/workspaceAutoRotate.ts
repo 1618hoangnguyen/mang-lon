@@ -2,7 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { vault } from '../store/vault'
 import { settingsManager, getAppDataDir } from '../store/settings'
-import { Account } from '../store/models'
+import { Account, AccountQuota, QuotaWindow } from '../store/models'
 import { BrowserPool } from '../automation/browserPool'
 import { runWorkspaceJoinFlow } from '../automation/workspaceJoinFlow'
 import { fetchInviteLink } from './emailOtpClient'
@@ -171,6 +171,138 @@ function broadcastWorkspaceProgress(ev: WorkspaceProgressEvent): void {
   } catch {}
 }
 
+const DEFAULT_RECYCLE_COOLDOWN_MS = 5 * 60 * 60 * 1000
+
+function getWindowResetMs(window?: QuotaWindow, checkedAt?: string): number | undefined {
+  if (!window) return undefined
+  if (typeof window.resetAt === 'number' && Number.isFinite(window.resetAt) && window.resetAt > 0) {
+    return window.resetAt * 1000
+  }
+  if (checkedAt) {
+    const checkedMs = Date.parse(checkedAt)
+    if (Number.isFinite(checkedMs)) {
+      if (
+        typeof window.resetAfterSeconds === 'number' &&
+        Number.isFinite(window.resetAfterSeconds) &&
+        window.resetAfterSeconds >= 0
+      ) {
+        return checkedMs + window.resetAfterSeconds * 1000
+      }
+      if (
+        typeof window.limitWindowSeconds === 'number' &&
+        Number.isFinite(window.limitWindowSeconds) &&
+        window.limitWindowSeconds > 0
+      ) {
+        return checkedMs + window.limitWindowSeconds * 1000
+      }
+    }
+  }
+  return undefined
+}
+
+function isWindowStillActive(
+  window: QuotaWindow | undefined,
+  checkedAt: string | undefined,
+  nowMs: number
+): boolean {
+  if (!window) return false
+  const resetMs = getWindowResetMs(window, checkedAt)
+  if (resetMs !== undefined && resetMs <= nowMs) return false
+  return true
+}
+
+/**
+ * Kiểm tra quota lưu trong Vault có còn đang chạm ngưỡng hay không, có tính đến resetAt.
+ * Nếu cửa sổ quota đã qua thời điểm resetAt thì coi như đã hồi, không chặn quay vòng Pool.
+ */
+export function isCachedQuotaStillExhausted(
+  quota?: AccountQuota,
+  thresholdPercent = 100,
+  nowMs = Date.now()
+): boolean {
+  if (!quota || quota.error) return false
+  const primaryActive = isWindowStillActive(quota.primary, quota.checkedAt, nowMs)
+  const secondaryActive = isWindowStillActive(quota.secondary, quota.checkedAt, nowMs)
+  const primaryOver = (quota.primary?.usedPercent ?? -1) >= thresholdPercent
+  const secondaryOver = (quota.secondary?.usedPercent ?? -1) >= thresholdPercent
+  if (primaryActive && primaryOver) return true
+  if (secondaryActive && secondaryOver) return true
+  if (quota.limitReached) {
+    if (primaryOver || secondaryOver) return false
+    if (!quota.primary && !quota.secondary) return true
+    if (quota.primary) return primaryActive
+    return secondaryActive
+  }
+  return false
+}
+
+function getEffectiveCachedQuotaPercent(quota?: AccountQuota, nowMs = Date.now()): number {
+  if (!quota || quota.error) return -1
+  const primaryActive = isWindowStillActive(quota.primary, quota.checkedAt, nowMs)
+  const secondaryActive = isWindowStillActive(quota.secondary, quota.checkedAt, nowMs)
+  const p = primaryActive ? (quota.primary?.usedPercent ?? -1) : -1
+  const s = secondaryActive ? (quota.secondary?.usedPercent ?? -1) : -1
+  if (quota.limitReached) {
+    const primaryHit = (quota.primary?.usedPercent ?? -1) >= 95
+    const secondaryHit = (quota.secondary?.usedPercent ?? -1) >= 95
+    const limitStillActive =
+      primaryHit || secondaryHit
+        ? (primaryHit && primaryActive) || (secondaryHit && secondaryActive)
+        : quota.primary
+        ? primaryActive
+        : quota.secondary
+        ? secondaryActive
+        : true
+    if (limitStillActive) return 100
+  }
+  const activeMax = Math.max(p, s)
+  if (activeMax >= 0) return activeMax
+  // Có dữ liệu quota trước đó nhưng tất cả cửa sổ đều đã qua hạn reset -> coi như đã về 0%
+  if (quota.primary || quota.secondary) return 0
+  return -1
+}
+
+export function computeQuotaCooldownUntil(
+  quota: AccountQuota | undefined,
+  thresholdPercent: number,
+  nowMs = Date.now()
+): string {
+  const candidates: number[] = []
+  const primaryResetMs = getWindowResetMs(quota?.primary, quota?.checkedAt)
+  const secondaryResetMs = getWindowResetMs(quota?.secondary, quota?.checkedAt)
+
+  if (
+    quota?.primary &&
+    quota.primary.usedPercent >= thresholdPercent &&
+    primaryResetMs !== undefined &&
+    primaryResetMs > nowMs
+  ) {
+    candidates.push(primaryResetMs)
+  }
+  if (
+    quota?.secondary &&
+    quota.secondary.usedPercent >= thresholdPercent &&
+    secondaryResetMs !== undefined &&
+    secondaryResetMs > nowMs
+  ) {
+    candidates.push(secondaryResetMs)
+  }
+
+  if (candidates.length > 0) {
+    return new Date(Math.max(...candidates) + 2 * 60 * 1000).toISOString()
+  }
+  return new Date(nowMs + DEFAULT_RECYCLE_COOLDOWN_MS).toISOString()
+}
+
+function getAccountRotationOrderMs(acc: Account): number {
+  for (const iso of [acc.lastKickedAt, acc.tokens?.lastRefresh, acc.createdAt, acc.updatedAt]) {
+    if (!iso) continue
+    const parsed = Date.parse(iso)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return 0
+}
+
 interface ReplacementFilter {
   inWorkspaceEmails: Set<string>
   usedReplacementEmails: Set<string>
@@ -178,12 +310,19 @@ interface ReplacementFilter {
   thresholdPercent: number
   preferWithPassword: boolean
   requirePassword?: boolean
+  nowMs?: number
+}
+
+export interface RecyclableCandidateResult {
+  ready: Account[]
+  coolingDown: Array<{ account: Account; readyAtMs: number }>
 }
 
 export function rankReplacementCandidates(
   vaultAccounts: Account[],
   options: ReplacementFilter
 ): Account[] {
+  const nowMs = options.nowMs ?? Date.now()
   const candidates = vaultAccounts.filter((acc) => {
     const emailLower = acc.email.toLowerCase()
     if (options.inWorkspaceEmails.has(emailLower)) return false
@@ -194,7 +333,11 @@ export function rankReplacementCandidates(
     if (acc.status === 'locked' || acc.status === 'expired') return false
     if (acc.tokens?.webOnly) return false
     if (options.requirePassword && !acc.credential?.password) return false
-    if (isQuotaExhausted(acc.quota, options.thresholdPercent)) return false
+    if (acc.quotaCooldownUntil) {
+      const cooldownMs = Date.parse(acc.quotaCooldownUntil)
+      if (Number.isFinite(cooldownMs) && cooldownMs > nowMs) return false
+    }
+    if (isCachedQuotaStillExhausted(acc.quota, options.thresholdPercent, nowMs)) return false
     return true
   })
 
@@ -204,12 +347,121 @@ export function rankReplacementCandidates(
       const bPwd = b.credential?.password ? 1 : 0
       if (aPwd !== bPwd) return bPwd - aPwd
     }
-    const usedA = getMaxQuotaUsedPercent(a.quota)
-    const usedB = getMaxQuotaUsedPercent(b.quota)
+    const usedA = getEffectiveCachedQuotaPercent(a.quota, nowMs)
+    const usedB = getEffectiveCachedQuotaPercent(b.quota, nowMs)
     const scoreA = usedA < 0 ? 10 : usedA
     const scoreB = usedB < 0 ? 10 : usedB
-    return scoreA - scoreB
+    if (scoreA !== scoreB) return scoreA - scoreB
+
+    // Ưu tiên acc chưa từng bị kick trước; khi xoay vòng lại thì lấy acc cũ nhất lên đầu
+    const aKicked = a.lastKickedAt ? 1 : 0
+    const bKicked = b.lastKickedAt ? 1 : 0
+    if (aKicked !== bKicked) return aKicked - bKicked
+
+    return getAccountRotationOrderMs(a) - getAccountRotationOrderMs(b)
   })
+}
+
+/**
+ * Lượt dự phòng khi Pool đã xoay hết các acc mới:
+ * Tìm các acc cũ đã nghỉ đủ thời gian hồi quota (kể cả khi token Team cũ bị 401/expired sau khi kick)
+ * để quay vòng lại từ acc cũ nhất và tự đăng nhập lại lấy token Team mới.
+ */
+export function rankRecyclableCandidates(
+  vaultAccounts: Account[],
+  options: ReplacementFilter & { liveExhaustedEmails?: Set<string> }
+): RecyclableCandidateResult {
+  const nowMs = options.nowMs ?? Date.now()
+  const ready: Account[] = []
+  const coolingDown: Array<{ account: Account; readyAtMs: number }> = []
+
+  const activeQuotaReadyAtMs = (acc: Account, fallbackBaseMs: number): number => {
+    const q = acc.quota
+    const candidates: number[] = []
+    if (q?.primary && q.primary.usedPercent >= options.thresholdPercent) {
+      const r = getWindowResetMs(q.primary, q.checkedAt)
+      if (r !== undefined && r > nowMs) candidates.push(r)
+    }
+    if (q?.secondary && q.secondary.usedPercent >= options.thresholdPercent) {
+      const r = getWindowResetMs(q.secondary, q.checkedAt)
+      if (r !== undefined && r > nowMs) candidates.push(r)
+    }
+    return candidates.length > 0 ? Math.max(...candidates) : fallbackBaseMs + DEFAULT_RECYCLE_COOLDOWN_MS
+  }
+
+  for (const acc of vaultAccounts) {
+    const emailLower = acc.email.toLowerCase()
+    if (options.inWorkspaceEmails.has(emailLower)) continue
+    if (options.usedReplacementEmails.has(emailLower)) continue
+    if (options.allowedIds && options.allowedIds.size > 0 && !options.allowedIds.has(acc.id)) {
+      continue
+    }
+    if (acc.status === 'locked') continue
+    if (acc.tokens?.webOnly) continue
+    if (!acc.credential?.password) continue
+    if (options.liveExhaustedEmails?.has(emailLower)) continue
+
+    // 1. Có mốc hồi quota tường minh (từ lần bị kick gần nhất)
+    if (acc.quotaCooldownUntil) {
+      const cooldownMs = Date.parse(acc.quotaCooldownUntil)
+      if (Number.isFinite(cooldownMs)) {
+        if (cooldownMs > nowMs) {
+          coolingDown.push({ account: acc, readyAtMs: cooldownMs })
+        } else {
+          ready.push(acc)
+        }
+        continue
+      }
+    }
+
+    // 2. Có lastKickedAt (từ các phiên bản ghi nhận mốc kick)
+    if (acc.lastKickedAt) {
+      const kickedMs = Date.parse(acc.lastKickedAt)
+      if (Number.isFinite(kickedMs)) {
+        const hasActiveNonFreeExhausted =
+          !acc.quota?.error &&
+          (acc.quota?.planType || '').toLowerCase() !== 'free' &&
+          isCachedQuotaStillExhausted(acc.quota, options.thresholdPercent, nowMs)
+        if (hasActiveNonFreeExhausted) {
+          coolingDown.push({ account: acc, readyAtMs: activeQuotaReadyAtMs(acc, kickedMs) })
+        } else if (kickedMs + DEFAULT_RECYCLE_COOLDOWN_MS > nowMs) {
+          coolingDown.push({ account: acc, readyAtMs: kickedMs + DEFAULT_RECYCLE_COOLDOWN_MS })
+        } else {
+          ready.push(acc)
+        }
+        continue
+      }
+    }
+
+    // 3. Acc mới nhập email|pass|2FA chưa từng đăng nhập lấy token
+    if (acc.status === 'new' && !acc.tokens?.accessToken) {
+      ready.push(acc)
+      continue
+    }
+
+    // 4. Tương thích ngược với các acc đã bị kick trước khi có lastKickedAt:
+    //    dựa vào tokens.lastRefresh (chỉ cập nhật khi đăng nhập/refresh) để tránh nhận nhầm acc lỗi mới tinh.
+    const lastRefreshMs = acc.tokens?.lastRefresh ? Date.parse(acc.tokens.lastRefresh) : NaN
+    if (!Number.isFinite(lastRefreshMs)) continue
+
+    const hasActiveNonFreeExhausted =
+      !acc.quota?.error &&
+      (acc.quota?.planType || '').toLowerCase() !== 'free' &&
+      isCachedQuotaStillExhausted(acc.quota, options.thresholdPercent, nowMs)
+
+    if (hasActiveNonFreeExhausted) {
+      coolingDown.push({ account: acc, readyAtMs: activeQuotaReadyAtMs(acc, lastRefreshMs) })
+    } else if (lastRefreshMs + DEFAULT_RECYCLE_COOLDOWN_MS > nowMs) {
+      coolingDown.push({ account: acc, readyAtMs: lastRefreshMs + DEFAULT_RECYCLE_COOLDOWN_MS })
+    } else {
+      ready.push(acc)
+    }
+  }
+
+  ready.sort((a, b) => getAccountRotationOrderMs(a) - getAccountRotationOrderMs(b))
+  coolingDown.sort((a, b) => a.readyAtMs - b.readyAtMs)
+
+  return { ready, coolingDown }
 }
 
 export function pickReplacementCandidate(
@@ -479,29 +731,89 @@ async function runRotateCycle(
   }
 
   // Chọn acc thay thế và check quota thật TRƯỚC khi đụng vào seat
-  const chooseReplacement = async (exclude: string[]): Promise<Account | null> => {
-    const ranked = rankReplacementCandidates(allVaultAccounts, {
+  const chooseReplacement = async (
+    exclude: string[]
+  ): Promise<{ account: Account | null; coolingDownHint?: string }> => {
+    const baseFilter: ReplacementFilter = {
       inWorkspaceEmails,
       usedReplacementEmails: new Set([...usedReplacementEmails, ...exclude]),
       allowedIds,
       thresholdPercent: threshold,
       preferWithPassword: autoJoin,
       requirePassword: autoJoin
-    })
+    }
+    const ranked = rankReplacementCandidates(allVaultAccounts, baseFilter)
+    const liveExhaustedEmails = new Set<string>()
     for (const acc of ranked) {
       if (!acc.tokens?.accessToken) continue
       // Không lưu kết quả này vào Vault: đây là quota ngoài Workspace, sẽ ghi đè mốc hết quota cũ
-      const quota = await fetchAccountQuota(acc.tokens.accessToken)
+      let quota = await fetchAccountQuota(acc.tokens.accessToken)
+      if (isAuthQuotaError(quota.error) && acc.tokens.refreshToken) {
+        const refRes = await refreshOAuthToken(acc.tokens.refreshToken).catch(() => ({
+          tokens: undefined,
+          error: 'refresh failed'
+        }))
+        if (refRes.tokens?.access_token) {
+          const nowIso = new Date().toISOString()
+          const jwtInfo = decodeJwt(refRes.tokens.access_token)
+          acc.tokens = {
+            accessToken: refRes.tokens.access_token,
+            refreshToken: refRes.tokens.refresh_token || acc.tokens.refreshToken,
+            idToken: refRes.tokens.id_token || acc.tokens.idToken,
+            expiresIn: refRes.tokens.expires_in || acc.tokens.expiresIn || 864000,
+            expiresAt:
+              typeof jwtInfo.exp === 'number' && Number.isFinite(jwtInfo.exp)
+                ? new Date(jwtInfo.exp * 1000).toISOString()
+                : undefined,
+            lastRefresh: nowIso
+          }
+          acc.status = 'ok'
+          acc.lastError = undefined
+          acc.updatedAt = nowIso
+          await vault.upsert(acc)
+          quota = await fetchAccountQuota(acc.tokens.accessToken)
+        }
+      }
       if (quota.error) {
         emit(`Bỏ qua acc dự phòng ${acc.email}: ${quota.error}`, 'info', acc.email)
       } else if (isQuotaExhausted(quota, threshold)) {
         emit(`Bỏ qua acc dự phòng ${acc.email}: đã hết quota`, 'info', acc.email)
+        if ((quota.planType || '').toLowerCase() !== 'free') {
+          liveExhaustedEmails.add(acc.email.toLowerCase())
+        }
       } else {
         usedReplacementEmails.add(acc.email.toLowerCase())
-        return acc
+        return { account: acc }
       }
     }
-    return null
+
+    // Lượt 2 (Quay vòng Pool): Khi các acc mới đã dùng hết lượt, quay về acc cũ nhất đã hồi quota
+    if (reloginAfterJoin) {
+      const { ready, coolingDown } = rankRecyclableCandidates(allVaultAccounts, {
+        ...baseFilter,
+        liveExhaustedEmails
+      })
+      if (ready.length > 0) {
+        const recycled = ready[0]
+        usedReplacementEmails.add(recycled.email.toLowerCase())
+        emit(
+          `Đã xoay hết lượt Pool → quay vòng lại acc cũ nhất ${recycled.email} (sẽ tự đăng nhập lại lấy token Team mới).`,
+          'info',
+          recycled.email
+        )
+        return { account: recycled }
+      }
+      if (coolingDown.length > 0) {
+        const earliest = coolingDown[0]
+        const remainMin = Math.max(1, Math.ceil((earliest.readyAtMs - Date.now()) / 60000))
+        return {
+          account: null,
+          coolingDownHint: `${coolingDown.length} acc đang chờ hồi quota, sớm nhất ${earliest.account.email} còn ~${remainMin} phút`
+        }
+      }
+    }
+
+    return { account: null }
   }
 
   // Ghi nhận một lần thất bại; quá số lần thì bỏ acc này để chu kỳ sau chọn acc khác
@@ -601,9 +913,12 @@ async function runRotateCycle(
           return true
         }
         if (!replacement) {
-          replacement = (await chooseReplacement(entry.failedReplacements)) ?? undefined
+          const picked = await chooseReplacement(entry.failedReplacements)
+          replacement = picked.account ?? undefined
           if (!replacement) {
-            record.error = 'Không còn tài khoản dự phòng nào đủ điều kiện.'
+            record.error = picked.coolingDownHint
+              ? `Không còn tài khoản dự phòng nào đủ điều kiện (${picked.coolingDownHint}).`
+              : 'Không còn tài khoản dự phòng nào đủ điều kiện.'
             await fail(`${seatName(entry)} chưa lấp được: ${record.error}`, entry.kickedEmail || undefined)
             return false
           }
@@ -727,6 +1042,9 @@ async function runRotateCycle(
           replacement.chatgptAccountId = loginRes.accountId || workspaceId
           replacement.planType = loginRes.planType || 'team'
           replacement.status = 'ok'
+          replacement.lastError = undefined
+          replacement.quota = undefined
+          replacement.quotaCooldownUntil = undefined
           replacement.updatedAt = now
           await vault.upsert(replacement)
           record.reloggedIn = true
@@ -967,7 +1285,7 @@ async function runRotateCycle(
   }
 
   let checkedMembers = 0
-  const exhaustedMembers: Array<{ id: string; email: string; reason: string }> = []
+  const exhaustedMembers: Array<{ id: string; email: string; reason: string; quota?: AccountQuota }> = []
 
   for (const member of nonOwnerMembers) {
     if (rotateCancelled) break
@@ -1068,7 +1386,7 @@ async function runRotateCycle(
     if (isQuotaExhausted(quota, threshold)) {
       const reason = `${source}Hết quota (${maxUsed}% >= ngưỡng ${threshold}%)`
       emit(`Phát hiện ${member.email} ${reason}`, 'error', member.email)
-      exhaustedMembers.push({ id: member.id, email: member.email, reason })
+      exhaustedMembers.push({ id: member.id, email: member.email, reason, quota })
     } else {
       const note = source
         ? `${autoSyncCliProxyApi ? 'CPA' : 'Codex'} báo hết quota nhưng quota thật chưa tới ngưỡng, không đổi`
@@ -1104,9 +1422,12 @@ async function runRotateCycle(
     }
     swaps.push(record)
 
-    const replacement = await chooseReplacement([])
+    const picked = await chooseReplacement([])
+    const replacement = picked.account
     if (!replacement) {
-      record.error = 'Không còn tài khoản dự phòng nào đủ điều kiện trong Pool/Vault để thay thế.'
+      record.error = picked.coolingDownHint
+        ? `Không còn tài khoản dự phòng nào đủ điều kiện trong Pool/Vault để thay thế (${picked.coolingDownHint}).`
+        : 'Không còn tài khoản dự phòng nào đủ điều kiện trong Pool/Vault để thay thế.'
       await fail(`${ex.email}: ${record.error}`, ex.email)
       continue
     }
@@ -1147,9 +1468,15 @@ async function runRotateCycle(
     seatCount--
     const kickedVaultAcc = vaultByEmail.get(ex.email.toLowerCase())
     if (kickedVaultAcc) {
+      const nowIso = new Date().toISOString()
       kickedVaultAcc.planType = 'free'
       kickedVaultAcc.chatgptAccountId = undefined
-      kickedVaultAcc.updatedAt = new Date().toISOString()
+      kickedVaultAcc.lastKickedAt = nowIso
+      kickedVaultAcc.quotaCooldownUntil = computeQuotaCooldownUntil(
+        ex.quota ?? kickedVaultAcc.quota,
+        threshold
+      )
+      kickedVaultAcc.updatedAt = nowIso
       await vault.upsert(kickedVaultAcc)
     }
     emit(`Đã kick ${ex.email} khỏi Workspace thành công.`, 'success', ex.email)
