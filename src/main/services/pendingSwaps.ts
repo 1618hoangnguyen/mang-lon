@@ -15,6 +15,8 @@ export interface PendingSwap {
   attempts: number
   failedReplacements: string[]
   createdAt: string
+  /** Thời điểm gửi lời mời gần nhất cho replacementEmail để không lấy nhầm link mời cũ */
+  invitedAt?: string
 }
 
 function filePath(): string {

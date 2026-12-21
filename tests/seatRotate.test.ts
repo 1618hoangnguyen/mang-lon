@@ -17,6 +17,8 @@ const world = vi.hoisted(() => ({
   listFailsAfterKick: false,
   listError: '',
   mail: {} as { link?: string; error?: string; fatal?: boolean },
+  mailAfterArgs: [] as number[],
+  revokeError: '',
   joinLinks: [] as string[],
   loginError: '',
   loginCalls: [] as string[],
@@ -61,6 +63,7 @@ vi.mock('../src/main/services/workspaceClient', () => ({
   },
   revokeWorkspaceInvite: async (_t: string, _w: string, email: string) => {
     world.revoked.push(email)
+    if (world.revokeError) throw new Error(world.revokeError)
     world.invites = world.invites.filter((i) => i.emailAddress !== email)
   }
 }))
@@ -84,7 +87,12 @@ vi.mock('../src/main/automation/workspaceJoinFlow', () => ({
     return { success: true }
   }
 }))
-vi.mock('../src/main/services/emailOtpClient', () => ({ fetchInviteLink: async () => world.mail }))
+vi.mock('../src/main/services/emailOtpClient', () => ({
+  fetchInviteLink: async (_cfg: unknown, _email: string, after: number) => {
+    world.mailAfterArgs.push(after)
+    return world.mail
+  }
+}))
 vi.mock('../src/main/automation/loginFlow', () => ({
   runLoginFlow: async (_page: unknown, email: string) => {
     world.loginCalls.push(email)
@@ -162,6 +170,8 @@ beforeEach(() => {
   world.listFailsAfterKick = false
   world.listError = ''
   world.mail = { link: 'https://chatgpt.com/auth/login?x=1' }
+  world.mailAfterArgs = []
+  world.revokeError = ''
   world.joinLinks = []
   world.loginError = ''
   world.loginCalls = []
@@ -653,6 +663,45 @@ describe('đổi seat', () => {
       }
     )
     expect(rec.ready.map((x) => x.id)).toEqual(['a', 'b'])
+  })
+
+  it('gửi lại lời mời dùng mốc invitedAt mới để không đọc nhầm link mời cũ từ createdAt', async () => {
+    // Chu kỳ 1: mời và join lỗi
+    world.joinError = 'temp'
+    await runWorkspaceAutoRotateOnce(options)
+    // Giả lập lời mời cũ đã biến mất khỏi Workspace và swap được tạo từ 2 tiếng trước
+    world.invites = []
+    const swaps = loadPendingSwaps()
+    expect(swaps).toHaveLength(1)
+    swaps[0].createdAt = new Date(Date.now() - 2 * 3600 * 1000).toISOString()
+    fs.writeFileSync(path.join(dataDir, 'pending-swaps.json'), JSON.stringify(swaps, null, 2))
+
+    // Chu kỳ 2: gửi lại lời mời -> after phải gần hiện tại (invitedAt - 30s), không phải 2 tiếng trước
+    const beforeReinvite = Date.now()
+    world.joinError = ''
+    await runWorkspaceAutoRotateOnce(options)
+    const lastAfter = world.mailAfterArgs[world.mailAfterArgs.length - 1]
+    expect(lastAfter).toBeGreaterThanOrEqual(beforeReinvite - 35_000)
+    expect(loadPendingSwaps()).toEqual([])
+  })
+
+  it('thu hồi lời mời gặp 404 (đã tiêu thụ) vẫn chuyển sang acc dự phòng tiếp theo', async () => {
+    world.joinError = 'failed'
+    world.revokeError = 'Workspace API lỗi HTTP 404: Invite not found'
+    for (let i = 0; i < 3; i++) await runWorkspaceAutoRotateOnce(options)
+
+    const swaps = loadPendingSwaps()
+    expect(swaps).toHaveLength(1)
+    expect(swaps[0].replacementEmail).toBeUndefined()
+    expect(swaps[0].failedReplacements).toEqual(['new1@x.com'])
+
+    // Lời mời cũ đã bị tiêu thụ/không còn trong danh sách invites
+    world.invites = []
+    world.joinError = ''
+    world.revokeError = ''
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.invited).toEqual(['new1@x.com', 'new2@x.com'])
+    expect(loadPendingSwaps()).toEqual([])
   })
 })
 

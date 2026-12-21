@@ -32,6 +32,163 @@ const ACCEPT_INVITE_BUTTONS = [
   'a:has-text("Tham gia")'
 ]
 
+const TRY_AGAIN_BUTTONS = [
+  'button:has-text("Try again")',
+  'button:has-text("Retry")',
+  'button:has-text("Thử lại")'
+]
+
+const FOLLOWUP_JOIN_BUTTONS = [
+  'button:has-text("Continue")',
+  'button:has-text("Confirm")',
+  'button:has-text("Start with")',
+  'button:has-text("Start fresh")',
+  'button:has-text("Keep personal")',
+  'button:has-text("Skip")',
+  'button:has-text("Okay")',
+  'button:has-text("Get started")',
+  'button:has-text("Tiếp tục")',
+  'button:has-text("Xác nhận")'
+]
+
+const ACCEPT_INVITE_TIMEOUT_MS = 35000
+const MAX_TRY_AGAIN_CLICKS = 3
+
+export interface AcceptInviteTimings {
+  settleMs?: number
+  initialWaitMs?: number
+  pollMs?: number
+  afterClickMs?: number
+  afterTryAgainMs?: number
+  timeoutMs?: number
+}
+
+/**
+ * Mở link mời Workspace và chờ trang /accept-invite xử lý xong hoàn toàn:
+ * - Đợi qua trạng thái spinner "Joining workspace…" (không đóng trình duyệt giữa chừng)
+ * - Tự bấm "Try again" tối đa 3 lần nếu OpenAI báo lỗi tạm "Couldn't finish accepting your invite"
+ * - Bấm nút Accept/Join và các bước xác nhận tiếp theo (nếu có) cho đến khi rời khỏi /accept-invite
+ */
+export async function acceptInviteOnPage(
+  page: Page,
+  email: string,
+  inviteLink: string,
+  onStep?: (step: string) => void,
+  timings: AcceptInviteTimings = {}
+): Promise<WorkspaceJoinResult> {
+  const settleMs = timings.settleMs ?? 1500
+  const initialWaitMs = timings.initialWaitMs ?? 2000
+  const pollMs = timings.pollMs ?? 1500
+  const afterClickMs = timings.afterClickMs ?? 2500
+  const afterTryAgainMs = timings.afterTryAgainMs ?? 3000
+  const timeoutMs = timings.timeoutMs ?? ACCEPT_INVITE_TIMEOUT_MS
+
+  // Đợi session chatgpt.com sau đăng nhập ổn định trước khi nhảy sang /accept-invite
+  await page.waitForLoadState('networkidle', { timeout: Math.max(1000, settleMs * 3) }).catch(() => {})
+  if (settleMs > 0) await page.waitForTimeout(settleMs)
+
+  onStep?.(`[Auto-Join] Mở link trong thư mời...`)
+  await page.goto(inviteLink, { waitUntil: 'domcontentloaded', timeout: 30000 })
+  if (initialWaitMs > 0) await page.waitForTimeout(initialWaitMs)
+
+  const deadline = Date.now() + timeoutMs
+  let tryAgainCount = 0
+  let loggedJoining = false
+
+  while (Date.now() < deadline) {
+    const curUrl = (page.url() || '').toLowerCase()
+    const bodyText = ((await page.innerText('body').catch(() => '')) || '').toLowerCase()
+
+    const onAcceptPage =
+      curUrl.includes('/accept-invite') ||
+      curUrl.includes('accept_wid=') ||
+      bodyText.includes('accept invite') ||
+      bodyText.includes('joining workspace') ||
+      bodyText.includes('accepting your invite') ||
+      bodyText.includes('accepting invite')
+
+    // Đã rời khỏi trang /accept-invite và không bị đẩy ngược về /auth/ -> hoàn tất
+    if (curUrl.includes('chatgpt.com') && !curUrl.includes('/auth/') && !onAcceptPage) {
+      await BrowserPool.clickFirstVisible(page, FOLLOWUP_JOIN_BUTTONS, 1200).catch(() => false)
+      if (settleMs > 0) await page.waitForTimeout(settleMs)
+      return { success: true, email }
+    }
+
+    // 1. Đang quay spinner "Joining workspace…" -> kiên nhẫn chờ, không đóng trình duyệt
+    const isJoiningSpinner =
+      bodyText.includes('joining workspace') ||
+      bodyText.includes('accepting invite') ||
+      bodyText.includes('đang tham gia')
+    if (isJoiningSpinner) {
+      if (!loggedJoining) {
+        onStep?.(`[Auto-Join] Đang chờ ChatGPT hoàn tất tham gia Workspace...`)
+        loggedJoining = true
+      }
+      if (pollMs > 0) await page.waitForTimeout(pollMs)
+      continue
+    }
+
+    // 2. Trang báo lỗi tạm ("Couldn't finish accepting your invite") -> bấm Try again
+    const hasTempError =
+      bodyText.includes("couldn't finish") ||
+      bodyText.includes('couldn’t finish') ||
+      bodyText.includes('something went wrong') ||
+      bodyText.includes('try again')
+    if (hasTempError) {
+      if (tryAgainCount < MAX_TRY_AGAIN_CLICKS) {
+        const retried = await BrowserPool.clickFirstVisible(page, TRY_AGAIN_BUTTONS, 1500)
+        if (retried) {
+          tryAgainCount++
+          loggedJoining = false
+          onStep?.(
+            `[Auto-Join] Trang chấp nhận lời mời báo lỗi tạm → bấm Try again (${tryAgainCount}/${MAX_TRY_AGAIN_CLICKS})...`
+          )
+          if (afterTryAgainMs > 0) await page.waitForTimeout(afterTryAgainMs)
+          continue
+        }
+      } else {
+        return {
+          success: false,
+          email,
+          error: `ChatGPT báo lỗi chấp nhận lời mời sau ${MAX_TRY_AGAIN_CLICKS} lần Try again: ${await describePage(page)}`
+        }
+      }
+    }
+
+    // 3. Bấm nút Accept / Join workspace (nếu có)
+    const clickedAccept = await BrowserPool.clickFirstVisible(page, ACCEPT_INVITE_BUTTONS, 1500)
+    if (clickedAccept) {
+      loggedJoining = false
+      onStep?.(`[Auto-Join] Đã bấm nút tham gia Workspace, đang chờ hoàn tất...`)
+      if (afterClickMs > 0) await page.waitForTimeout(afterClickMs)
+      continue
+    }
+
+    // 4. Bấm bước xác nhận tiếp theo trên /accept-invite (vd: Continue / Confirm / Keep personal / Skip)
+    const clickedFollowup = await BrowserPool.clickFirstVisible(page, FOLLOWUP_JOIN_BUTTONS, 1200)
+    if (clickedFollowup) {
+      loggedJoining = false
+      onStep?.(`[Auto-Join] Đã bấm bước xác nhận tiếp theo trên trang mời...`)
+      if (afterClickMs > 0) await page.waitForTimeout(afterClickMs)
+      continue
+    }
+
+    if (pollMs > 0) await page.waitForTimeout(pollMs)
+  }
+
+  // Kiểm tra chốt một lần nữa sau khi hết vòng chờ
+  const finalUrl = (page.url() || '').toLowerCase()
+  if (finalUrl.includes('chatgpt.com') && !finalUrl.includes('/accept-invite') && !finalUrl.includes('/auth/')) {
+    return { success: true, email }
+  }
+
+  return {
+    success: false,
+    email,
+    error: `chưa hoàn tất chấp nhận lời mời ở trang: ${await describePage(page)}`
+  }
+}
+
 /** Link lấy từ email là dữ liệu ngoài: chỉ mở trang của OpenAI, vì phiên đang đăng nhập. */
 export function isTrustedInviteLink(link: string): boolean {
   try {
@@ -169,15 +326,7 @@ export async function runWorkspaceJoinFlow(
     }
 
     if (inviteLink) {
-      onStep?.(`[Auto-Join] Mở link trong thư mời...`)
-      await page.goto(inviteLink, { waitUntil: 'domcontentloaded', timeout: 30000 })
-      await page.waitForTimeout(3000)
-      const clicked = await BrowserPool.clickFirstVisible(page, ACCEPT_INVITE_BUTTONS, 5000)
-      if (clicked) await page.waitForTimeout(3000)
-      // Lời mời có thể tự nhận khi mở link, nên người gọi vẫn kiểm tra danh sách thành viên; lỗi này chỉ để biết kẹt ở trang nào.
-      return clicked
-        ? { success: true, email }
-        : { success: false, email, error: `không thấy nút tham gia ở trang: ${await describePage(page)}` }
+      return await acceptInviteOnPage(page, email, inviteLink, onStep)
     }
 
     // Bước 4: Quét và bấm nút Accept Invite / Join Workspace trên chatgpt.com

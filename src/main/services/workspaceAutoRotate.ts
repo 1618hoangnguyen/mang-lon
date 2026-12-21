@@ -824,12 +824,22 @@ async function runRotateCycle(
     if (entry.attempts >= MAX_SWAP_ATTEMPTS) {
       try {
         if (invited) {
-          await revokeWorkspaceInvite(ownerToken, workspaceId, email)
+          try {
+            await revokeWorkspaceInvite(ownerToken, workspaceId, email)
+          } catch (revokeErr: any) {
+            const msg = String(revokeErr?.message || revokeErr || '')
+            const status = Number(revokeErr?.status || 0)
+            // Lời mời đã bị tiêu thụ hoặc không còn tồn tại (404) thì coi như đã thu hồi
+            if (status !== 404 && !/\b404\b|not found/i.test(msg)) {
+              throw revokeErr
+            }
+          }
           inWorkspaceEmails.delete(email.toLowerCase())
           seatCount--
         }
         entry.failedReplacements.push(email.toLowerCase())
         entry.replacementEmail = undefined
+        entry.invitedAt = undefined
         entry.attempts = 0
         note = 'chu kỳ sau sẽ chọn acc khác'
       } catch (err: any) {
@@ -923,14 +933,18 @@ async function runRotateCycle(
             return false
           }
           entry.replacementEmail = replacement.email
+          entry.invitedAt = undefined
           entry.attempts = 0
           persist()
         }
         record.replacementEmail = replacement.email
         try {
+          const inviteSentAt = new Date().toISOString()
           emit(`Đang mời ${replacement.email} vào seat trống...`, 'info', replacement.email)
           await inviteWorkspaceMembers(ownerToken, workspaceId, [replacement.email])
           record.invited = true
+          entry.invitedAt = inviteSentAt
+          persist()
           inWorkspaceEmails.add(replacement.email.toLowerCase())
           seatCount++
           emit(`Đã gửi lời mời Workspace tới ${replacement.email}.`, 'success', replacement.email)
@@ -965,7 +979,11 @@ async function runRotateCycle(
         }
 
         emit(`Seat còn trống, đang chờ thư mời gửi tới ${replacement.email}...`, 'info', replacement.email)
-        const mail = await waitForInviteLink(replacement.email, Date.parse(entry.createdAt) - 5 * 60 * 1000)
+        const inviteAfterMs =
+          entry.invitedAt && Number.isFinite(Date.parse(entry.invitedAt))
+            ? Date.parse(entry.invitedAt) - 30 * 1000
+            : Date.parse(entry.createdAt) - 5 * 60 * 1000
+        const mail = await waitForInviteLink(replacement.email, inviteAfterMs)
         if (!mail.link) {
           record.error = `Không lấy được link mời: ${mail.error}`
           // Lỗi cấu hình Worker thì đổi acc cũng vô ích: giữ lời mời, không tính lượt.
