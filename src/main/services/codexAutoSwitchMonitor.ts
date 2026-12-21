@@ -6,6 +6,10 @@ import {
   restartRunningCodexAppServers,
   useAccountForCodex
 } from '../codexSwitch'
+import { decodeJwt, refreshOAuthToken } from '../oauth/client'
+import { callbackServer } from '../oauth/callbackServer'
+import { BrowserPool } from '../automation/browserPool'
+import { runLoginFlow } from '../automation/loginFlow'
 import {
   autoSwitchCodexBestQuota,
   fetchAccountQuota,
@@ -38,10 +42,29 @@ export interface CodexAutoSwitchDeps {
   listAccounts?: () => Promise<Account[]>
   upsertAccount?: (acc: Account) => Promise<void>
   fetchQuota?: typeof fetchAccountQuota
+  refreshToken?: typeof refreshOAuthToken
+  reloginAccount?: (
+    acc: Account,
+    settings: AppSettings,
+    onStep: (step: string) => void
+  ) => Promise<{
+    success: boolean
+    tokens?: {
+      access_token: string
+      refresh_token?: string
+      id_token?: string
+      expires_in?: number
+    }
+    accountId?: string
+    planType?: string
+    error?: string
+    webOnly?: boolean
+  }>
   autoSwitch?: typeof autoSwitchCodexBestQuota
   useAccount?: typeof useAccountForCodex
   restartCodex?: typeof restartRunningCodexAppServers
   getOwnerAccountId?: () => string | undefined
+  isWorkspaceMonitorRunning?: () => boolean
   onSwitched?: (
     email: string,
     info?: { fromEmail?: string | null; toOwnerFallback?: boolean }
@@ -51,6 +74,59 @@ export interface CodexAutoSwitchDeps {
     isRunning?: () => boolean
   }
   disableSessionWatcher?: boolean
+}
+
+const SEAT_RELOGIN_COOLDOWN_MS = 30 * 60 * 1000
+
+async function defaultReloginSeat(
+  acc: Account,
+  settings: AppSettings,
+  onStep: (step: string) => void
+): Promise<{
+  success: boolean
+  tokens?: {
+    access_token: string
+    refresh_token?: string
+    id_token?: string
+    expires_in?: number
+  }
+  accountId?: string
+  planType?: string
+  error?: string
+  webOnly?: boolean
+}> {
+  if (!acc.credential?.password) {
+    return { success: false, error: 'Chưa lưu mật khẩu trong Vault' }
+  }
+  await callbackServer.start()
+  let session: any
+  try {
+    session = await BrowserPool.createSession({
+      headless: true,
+      channel: settings.browserChannel === 'msedge' ? 'msedge' : 'chrome'
+    })
+    const res = await runLoginFlow(
+      session.page,
+      acc.email,
+      acc.credential.password,
+      acc.credential.totpSecret,
+      onStep
+    )
+    return {
+      success: res.success,
+      tokens: res.tokens,
+      accountId: res.accountId,
+      planType: res.planType,
+      error: res.error,
+      webOnly: res.webOnly
+    }
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) }
+  } finally {
+    if (session) {
+      await BrowserPool.safeClose(session.browser, session.context)
+    }
+  }
 }
 
 export class CodexAutoSwitchMonitor {
@@ -64,10 +140,13 @@ export class CodexAutoSwitchMonitor {
   private nextRunAt?: string
   private lastMessage?: string
   private lastSwitchedTo?: string
-  private pendingReadySeatEmail: string | null = null
+  private pendingReadySeat: { email: string; tokenHealed: boolean } | null = null
+  private reloginCooldowns = new Map<string, number>()
+  private reloggingEmails = new Set<string>()
   private broadcaster: CodexAutoSwitchBroadcaster | null = null
   private quotaExhaustedTrigger: ((emails: string[]) => void | Promise<void>) | null = null
   private ownerAccountResolver: (() => string | undefined) | null = null
+  private workspaceMonitorRunningChecker: (() => boolean) | null = null
 
   constructor(private deps: CodexAutoSwitchDeps = {}) {}
 
@@ -81,6 +160,16 @@ export class CodexAutoSwitchMonitor {
 
   public setOwnerAccountResolver(fn: (() => string | undefined) | null): void {
     this.ownerAccountResolver = fn
+  }
+
+  public setWorkspaceMonitorRunningChecker(fn: (() => boolean) | null): void {
+    this.workspaceMonitorRunningChecker = fn
+  }
+
+  private isWorkspaceRotateActive(): boolean {
+    if (this.workspaceMonitorRunningChecker) return this.workspaceMonitorRunningChecker()
+    if (this.deps.isWorkspaceMonitorRunning) return this.deps.isWorkspaceMonitorRunning()
+    return false
   }
 
   private emit(channel: string, data: any): void {
@@ -235,16 +324,16 @@ export class CodexAutoSwitchMonitor {
   }
 
   private async drainPendingReadySeat(): Promise<void> {
-    while (this.pendingReadySeatEmail) {
-      const email = this.pendingReadySeatEmail
-      this.pendingReadySeatEmail = null
+    while (this.pendingReadySeat) {
+      const next = this.pendingReadySeat
+      this.pendingReadySeat = null
       const settings = await this.getSettings().catch(() => null)
       if (!settings?.autoSwitchCodexEnabled) return
       this.checking = true
       this.lastRunAt = new Date().toISOString()
       await this.broadcastStatus()
       try {
-        await this.processSeatReady(email, settings)
+        await this.processSeatReady(next.email, settings, { tokenHealed: next.tokenHealed })
       } catch (err: any) {
         console.warn('[CodexAutoSwitch] Deferred handleSeatReady error:', err?.message || err)
       } finally {
@@ -252,6 +341,74 @@ export class CodexAutoSwitchMonitor {
         await this.broadcastStatus()
       }
     }
+  }
+
+  private scheduleStandaloneSeatRelogin(acc: Account, settings: AppSettings): void {
+    const emailLower = acc.email.toLowerCase()
+    if (!acc.credential?.password) return
+    if (this.reloggingEmails.has(emailLower)) return
+    const cooldownUntil = this.reloginCooldowns.get(emailLower) || 0
+    if (cooldownUntil > Date.now()) return
+
+    this.reloggingEmails.add(emailLower)
+    const doRelogin = this.deps.reloginAccount || defaultReloginSeat
+    const upsertAcc = this.deps.upsertAccount || ((a: Account) => vault.upsert(a))
+
+    void (async () => {
+      try {
+        this.emitLog(
+          'info',
+          `Auto-Rotate Seat đang tắt → tự mở trình duyệt đăng nhập lại Seat ${acc.email} (không cần bật Auto-Heal)...`,
+          acc.email
+        )
+        const res = await doRelogin(acc, settings, (step) => {
+          this.emitLog('info', `[Tự đăng nhập lại Seat] ${step}`, acc.email)
+        })
+        if (res.success && res.tokens && !res.webOnly) {
+          const now = new Date().toISOString()
+          const jwtInfo = decodeJwt(res.tokens.access_token)
+          acc.tokens = {
+            accessToken: res.tokens.access_token,
+            refreshToken: res.tokens.refresh_token,
+            idToken: res.tokens.id_token,
+            expiresIn: res.tokens.expires_in || 864000,
+            expiresAt:
+              typeof jwtInfo.exp === 'number' && Number.isFinite(jwtInfo.exp)
+                ? new Date(jwtInfo.exp * 1000).toISOString()
+                : undefined,
+            lastRefresh: now
+          }
+          if (res.accountId) acc.chatgptAccountId = res.accountId
+          if (res.planType) acc.planType = res.planType
+          acc.status = 'ok'
+          acc.lastError = undefined
+          acc.updatedAt = now
+          await upsertAcc(acc)
+          this.reloginCooldowns.delete(emailLower)
+          this.emitLog(
+            'success',
+            `Đã tự đăng nhập lại và cấp token mới cho Seat ${acc.email}!`,
+            acc.email
+          )
+          await this.handleSeatReady(acc.email, { tokenHealed: true })
+        } else {
+          this.reloginCooldowns.set(emailLower, Date.now() + SEAT_RELOGIN_COOLDOWN_MS)
+          const errText = res.webOnly
+            ? 'dính phone verify, chỉ lấy được session web'
+            : res.error || 'đăng nhập không trả token'
+          this.emitLog('error', `Tự đăng nhập lại Seat ${acc.email} thất bại: ${errText}`, acc.email)
+        }
+      } catch (err: any) {
+        this.reloginCooldowns.set(emailLower, Date.now() + SEAT_RELOGIN_COOLDOWN_MS)
+        this.emitLog(
+          'error',
+          `Tự đăng nhập lại Seat ${acc.email} lỗi: ${err?.message || String(err)}`,
+          acc.email
+        )
+      } finally {
+        this.reloggingEmails.delete(emailLower)
+      }
+    })()
   }
 
   public async checkOnce(_trigger?: { reason?: string }): Promise<{
@@ -280,6 +437,9 @@ export class CodexAutoSwitchMonitor {
       const listAccs = this.deps.listAccounts || (() => vault.list())
       const upsertAcc = this.deps.upsertAccount || ((a: Account) => vault.upsert(a))
       const doFetchQuota = this.deps.fetchQuota || fetchAccountQuota
+      const doRefresh = this.deps.refreshToken || (this.deps.getSettings ? undefined : refreshOAuthToken)
+      const doUseAccount = this.deps.useAccount || useAccountForCodex
+      const doRestart = this.deps.restartCodex || restartRunningCodexAppServers
       const doSwitch = this.deps.autoSwitch || autoSwitchCodexBestQuota
 
       const currentEmail = getCur()
@@ -293,21 +453,97 @@ export class CodexAutoSwitchMonitor {
       )
 
       let currentExhaustedOrFailed = false
+      let currentAuthFailed = false
       let currentHealthyOwner = false
 
       // Kiểm tra nhanh tài khoản đang dùng trước; nếu là Seat còn khoẻ thì không cần quét cả Vault.
       if (currentAcc?.tokens?.accessToken && !currentAcc.tokens.webOnly) {
-        const fresh = await doFetchQuota(currentAcc.tokens.accessToken, currentAcc.chatgptAccountId)
-        currentAcc.quota = fresh
-        if (fresh.planType) currentAcc.planType = fresh.planType
-        const isAuthError = Boolean(
+        let fresh = await doFetchQuota(currentAcc.tokens.accessToken, currentAcc.chatgptAccountId)
+        let isAuthError = Boolean(
           fresh.error && (fresh.error.includes('401') || fresh.error.includes('403'))
         )
+
+        // Nếu token vừa gặp 401/403 -> thử OAuth Refresh nhanh (~1s) trước khi phải chuyển sang Owner / mở Playwright
+        if (isAuthError && doRefresh && currentAcc.tokens.refreshToken) {
+          this.emitLog(
+            'info',
+            `Token ${currentAcc.email} báo lỗi (${fresh.error}) → đang thử làm mới OAuth nhanh...`,
+            currentAcc.email
+          )
+          const refRes = await doRefresh(currentAcc.tokens.refreshToken).catch((err: any) => ({
+            error: err?.message || String(err),
+            tokens: undefined
+          }))
+          if (refRes.tokens?.access_token) {
+            const nowIso = new Date().toISOString()
+            const jwtInfo = decodeJwt(refRes.tokens.access_token)
+            currentAcc.tokens = {
+              accessToken: refRes.tokens.access_token,
+              refreshToken: refRes.tokens.refresh_token || currentAcc.tokens.refreshToken,
+              idToken: refRes.tokens.id_token || currentAcc.tokens.idToken,
+              expiresIn: refRes.tokens.expires_in || currentAcc.tokens.expiresIn || 864000,
+              expiresAt:
+                typeof jwtInfo.exp === 'number' && Number.isFinite(jwtInfo.exp)
+                  ? new Date(jwtInfo.exp * 1000).toISOString()
+                  : undefined,
+              lastRefresh: nowIso
+            }
+            if (jwtInfo.accountId) currentAcc.chatgptAccountId = jwtInfo.accountId
+            if (jwtInfo.planType) currentAcc.planType = jwtInfo.planType
+            currentAcc.status = 'ok'
+            currentAcc.lastError = undefined
+            currentAcc.updatedAt = nowIso
+            await upsertAcc(currentAcc)
+
+            fresh = await doFetchQuota(currentAcc.tokens.accessToken, currentAcc.chatgptAccountId)
+            isAuthError = Boolean(
+              fresh.error && (fresh.error.includes('401') || fresh.error.includes('403'))
+            )
+            if (!fresh.error && !isQuotaExhausted(fresh, threshold)) {
+              const planMatchesAfterRefresh =
+                !onlyTeamPlan || (currentAcc.planType || 'free').toLowerCase() === 'team'
+              if (planMatchesAfterRefresh && !currentIsOwner) {
+                const useRes = await doUseAccount(currentAcc)
+                if (useRes.success) {
+                  let restartedCount = 0
+                  let resumedCount = 0
+                  if (restartCodex) {
+                    const r = await doRestart({ resumePaseo }).catch(() => ({
+                      restarted: 0,
+                      resumed: 0
+                    }))
+                    restartedCount = r.restarted || 0
+                    resumedCount = r.resumed || 0
+                  }
+                  const restartNote =
+                    restartedCount > 0 ? ` • Đã restart ${restartedCount} codex app-server` : ''
+                  const resumeNote =
+                    resumedCount > 0
+                      ? ` • Đã gọi dậy ${resumedCount} phiên Codex (Paseo) làm tiếp`
+                      : ''
+                  const msg = `Đã tự làm mới OAuth Token cho Seat ${currentAcc.email} và nạp lại Codex CLI${restartNote}${resumeNote}.`
+                  currentAcc.quota = fresh
+                  currentAcc.updatedAt = new Date().toISOString()
+                  await upsertAcc(currentAcc)
+                  this.lastMessage = msg
+                  this.lastSwitchedTo = currentAcc.email
+                  this.watcher?.markSwitchedNow()
+                  this.emit('codex:switched', { email: currentAcc.email, message: msg })
+                  return { switched: true, toEmail: currentAcc.email, message: msg }
+                }
+              }
+            }
+          }
+        }
+
+        currentAcc.quota = fresh
+        if (fresh.planType) currentAcc.planType = fresh.planType
         if (isAuthError) {
           currentAcc.status = 'expired'
           currentAcc.lastError = fresh.error
         } else if (!fresh.error) {
           currentAcc.status = 'ok'
+          currentAcc.lastError = undefined
         }
         currentAcc.updatedAt = new Date().toISOString()
         await upsertAcc(currentAcc)
@@ -315,6 +551,7 @@ export class CodexAutoSwitchMonitor {
         const planMatches = !onlyTeamPlan || (currentAcc.planType || 'free').toLowerCase() === 'team'
         const exhausted = isQuotaExhausted(fresh, threshold) || isAuthError
         currentExhaustedOrFailed = exhausted
+        currentAuthFailed = isAuthError
 
         if (planMatches && !fresh.error && !exhausted) {
           if (!currentIsOwner) {
@@ -327,7 +564,7 @@ export class CodexAutoSwitchMonitor {
         }
       }
 
-      // Nếu Seat hiện tại chạm ngưỡng/hết quota -> kích hoạt Auto-Rotate Seat ngay lập tức
+      // Nếu Seat hiện tại chạm ngưỡng/hết quota hoặc hết hạn token -> kích hoạt Auto-Rotate Seat ngay lập tức
       if (currentAcc && currentExhaustedOrFailed && !currentIsOwner) {
         const used = getMaxQuotaUsedPercent(currentAcc.quota)
         const detail = currentAcc.quota?.error
@@ -335,10 +572,15 @@ export class CodexAutoSwitchMonitor {
           : `đã dùng ${used >= 0 ? used : 100}% >= ${threshold}%`
         this.emitLog(
           'error',
-          `Seat ${currentAcc.email} hết quota (${detail}) → kích hoạt đổi Seat & chuyển tài khoản Codex...`,
+          currentAuthFailed
+            ? `Token Seat ${currentAcc.email} hết hạn (${detail}) → kích hoạt tự đăng nhập lại Seat & chuyển tạm tài khoản Codex...`
+            : `Seat ${currentAcc.email} hết quota (${detail}) → kích hoạt đổi Seat & chuyển tài khoản Codex...`,
           currentAcc.email
         )
         await this.notifyQuotaExhausted([currentAcc.email])
+        if (currentAuthFailed && !this.isWorkspaceRotateActive()) {
+          this.scheduleStandaloneSeatRelogin(currentAcc, settings)
+        }
       }
 
       const switchOptions: Parameters<typeof autoSwitchCodexBestQuota>[1] = {
@@ -383,10 +625,13 @@ export class CodexAutoSwitchMonitor {
   }
 
   /**
-   * Được gọi ngay khi Workspace Auto-Rotate hoàn tất đưa một Seat mới vào và đăng nhập lại xong.
-   * Nếu Codex đang dùng tạm Owner (hoặc acc hết quota/không hợp lệ) thì tự động chuyển về Seat mới ngay.
+   * Được gọi ngay khi Workspace Auto-Rotate hoàn tất đưa một Seat mới vào hoặc tự đăng nhập lại Seat hết hạn token.
+   * Nếu Codex đang dùng tạm Owner (hoặc đang dùng chính Seat vừa được hồi sinh token) thì tự động nạp ngay.
    */
-  public async handleSeatReady(newSeatEmail: string): Promise<{
+  public async handleSeatReady(
+    newSeatEmail: string,
+    options?: { tokenHealed?: boolean }
+  ): Promise<{
     switched: boolean
     toEmail?: string
     message: string
@@ -401,8 +646,9 @@ export class CodexAutoSwitchMonitor {
       return { switched: false, message: 'Auto-Switch Codex đang tắt' }
     }
 
+    const tokenHealed = Boolean(options?.tokenHealed)
     if (this.checking) {
-      this.pendingReadySeatEmail = cleanEmail
+      this.pendingReadySeat = { email: cleanEmail, tokenHealed }
       return { switched: false, message: `Đang bận kiểm tra, đã xếp hàng chuyển sang Seat ${cleanEmail}` }
     }
 
@@ -411,7 +657,7 @@ export class CodexAutoSwitchMonitor {
     await this.broadcastStatus()
 
     try {
-      return await this.processSeatReady(cleanEmail, settings)
+      return await this.processSeatReady(cleanEmail, settings, { tokenHealed })
     } finally {
       this.checking = false
       await this.broadcastStatus()
@@ -421,12 +667,14 @@ export class CodexAutoSwitchMonitor {
 
   private async processSeatReady(
     cleanEmail: string,
-    settings: AppSettings
+    settings: AppSettings,
+    options?: { tokenHealed?: boolean }
   ): Promise<{
     switched: boolean
     toEmail?: string
     message: string
   }> {
+    const tokenHealed = Boolean(options?.tokenHealed)
     const threshold = Math.max(
       50,
       Math.min(100, Number(settings.autoSwitchCodexThresholdPercent || 95))
@@ -448,7 +696,10 @@ export class CodexAutoSwitchMonitor {
       ? all.find((a) => a.email.toLowerCase() === currentEmail.toLowerCase())
       : undefined
 
-    if (currentEmail && currentEmail.toLowerCase() === cleanEmail.toLowerCase()) {
+    const sameAccount = Boolean(
+      currentEmail && currentEmail.toLowerCase() === cleanEmail.toLowerCase()
+    )
+    if (sameAccount && !tokenHealed) {
       return { switched: false, message: `Codex CLI đã đang dùng Seat ${cleanEmail}` }
     }
 
@@ -466,7 +717,7 @@ export class CodexAutoSwitchMonitor {
     )
 
     // Đang chạy trên một Seat khoẻ khác rồi thì không ngắt ngang phiên làm việc
-    if (currentUsable && !currentIsOwner) {
+    if (!sameAccount && currentUsable && !currentIsOwner) {
       const msg = `Seat mới ${cleanEmail} đã sẵn sàng; giữ nguyên Seat đang dùng (${currentEmail}) để không gián đoạn.`
       this.emitLog('info', msg, cleanEmail)
       return { switched: false, message: msg }
@@ -522,8 +773,12 @@ export class CodexAutoSwitchMonitor {
         : resumeError
         ? ` • Lỗi gọi dậy Paseo: ${resumeError}`
         : ''
-    const msg = currentIsOwner
-      ? `Đổi Seat hoàn tất → đã chuyển Codex CLI từ Owner (${currentEmail}) về lại Seat (${seatAcc.email})${restartNote}${resumeNote}.`
+    const msg = sameAccount
+      ? `Đã tự đăng nhập lại Seat ${seatAcc.email} → nạp lại token mới cho Codex CLI${restartNote}${resumeNote}.`
+      : currentIsOwner
+      ? tokenHealed
+        ? `Đã tự đăng nhập lại Seat ${seatAcc.email} → chuyển Codex CLI từ Owner (${currentEmail}) về lại Seat (${seatAcc.email})${restartNote}${resumeNote}.`
+        : `Đổi Seat hoàn tất → đã chuyển Codex CLI từ Owner (${currentEmail}) về lại Seat (${seatAcc.email})${restartNote}${resumeNote}.`
       : `Seat mới ${seatAcc.email} đã sẵn sàng → đã tự động chuyển Codex CLI sang ${seatAcc.email}${restartNote}${resumeNote}.`
 
     this.lastMessage = msg

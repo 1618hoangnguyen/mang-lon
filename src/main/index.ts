@@ -170,14 +170,17 @@ app.whenReady().then(() => {
   workspaceAutoRotateMonitor.restoreFromDisk()
 
   // Nối dây 2 chiều giữa Auto-Switch Codex <-> Auto-Rotate Seat:
-  // 1) Seat chạm ngưỡng/hết quota -> trigger đổi Seat ngay (đồng thời chuyển tạm Codex sang Owner nếu chưa có Seat khác)
-  // 2) Seat mới vào Workspace & relogin xong -> chuyển ngược Codex từ Owner về lại Seat mới ngay
+  // 1) Seat chạm ngưỡng/hết quota hoặc hết hạn token -> trigger Auto-Rotate xử lý ngay (đồng thời chuyển tạm Codex sang Owner nếu chưa có Seat khác)
+  // 2) Seat mới vào Workspace hoặc Seat vừa tự đăng nhập lại xong -> chuyển ngược Codex từ Owner về lại Seat ngay
   codexAutoSwitchMonitor.setOwnerAccountResolver(() => workspaceAutoRotateMonitor.getOwnerAccountId())
+  codexAutoSwitchMonitor.setWorkspaceMonitorRunningChecker(() =>
+    workspaceAutoRotateMonitor.isRunning()
+  )
   codexAutoSwitchMonitor.setQuotaExhaustedTrigger((emails) =>
     workspaceAutoRotateMonitor.triggerNow(emails)
   )
-  setWorkspaceSeatReadyListener(async ({ email }) => {
-    await codexAutoSwitchMonitor.handleSeatReady(email)
+  setWorkspaceSeatReadyListener(async ({ email, tokenHealed }) => {
+    await codexAutoSwitchMonitor.handleSeatReady(email, { tokenHealed })
   })
 
   // Khởi động tiến trình làm mới token ngầm định kỳ (nếu được người dùng bật trong Settings)

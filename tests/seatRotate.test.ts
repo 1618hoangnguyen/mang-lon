@@ -18,6 +18,10 @@ const world = vi.hoisted(() => ({
   listError: '',
   mail: {} as { link?: string; error?: string; fatal?: boolean },
   joinLinks: [] as string[],
+  loginError: '',
+  loginCalls: [] as string[],
+  refreshError: '',
+  refreshCalls: [] as string[],
   kicked: [] as string[],
   invited: [] as string[],
   revoked: [] as string[],
@@ -82,10 +86,22 @@ vi.mock('../src/main/automation/workspaceJoinFlow', () => ({
 }))
 vi.mock('../src/main/services/emailOtpClient', () => ({ fetchInviteLink: async () => world.mail }))
 vi.mock('../src/main/automation/loginFlow', () => ({
-  runLoginFlow: async (_page: unknown, email: string) => ({
-    success: true,
-    tokens: { access_token: `new-${email}`, refresh_token: 'r' }
-  })
+  runLoginFlow: async (_page: unknown, email: string) => {
+    world.loginCalls.push(email)
+    if (world.loginError) return { success: false, error: world.loginError }
+    return {
+      success: true,
+      tokens: { access_token: `new-${email}`, refresh_token: 'r' }
+    }
+  }
+}))
+vi.mock('../src/main/oauth/client', () => ({
+  refreshOAuthToken: async (rt: string) => {
+    world.refreshCalls.push(rt)
+    if (world.refreshError) return { error: world.refreshError }
+    return { tokens: { access_token: `refreshed-${rt}`, refresh_token: `rt2-${rt}` } }
+  },
+  decodeJwt: () => ({})
 }))
 vi.mock('../src/main/oauth/callbackServer', () => ({ callbackServer: { start: async () => {} } }))
 vi.mock('../src/main/services/seatAlerts', () => ({
@@ -100,6 +116,7 @@ function usage(percent: number) {
 }
 
 import {
+  clearSeatReloginCooldowns,
   runWorkspaceAutoRotateOnce,
   rankReplacementCandidates,
   setWorkspaceSeatReadyListener,
@@ -143,6 +160,11 @@ beforeEach(() => {
   world.listError = ''
   world.mail = { link: 'https://chatgpt.com/auth/login?x=1' }
   world.joinLinks = []
+  world.loginError = ''
+  world.loginCalls = []
+  world.refreshError = ''
+  world.refreshCalls = []
+  clearSeatReloginCooldowns()
   Object.assign(rotateTimings, { seatCheckDelayMs: 0, inviteMailWaitMs: 0, inviteMailPollMs: 0 })
   world.kicked = []
   world.invited = []
@@ -347,11 +369,81 @@ describe('đổi seat', () => {
     expect(world.kicked).toEqual([])
   })
 
-  it('check quota thành viên lỗi thì cảnh báo và giữ nguyên seat', async () => {
-    world.quota = { old: { limitReached: false, checkedAt: '', error: 'HTTP 401' } }
+  it('check quota thành viên lỗi mạng/500 thì cảnh báo và giữ nguyên seat', async () => {
+    world.quota = { old: { limitReached: false, checkedAt: '', error: 'HTTP 500' } }
     await runWorkspaceAutoRotateOnce(options)
     expect(world.kicked).toEqual([])
-    expect(world.alerts.join()).toContain('HTTP 401')
+    expect(world.loginCalls).toEqual([])
+    expect(world.alerts.join()).toContain('HTTP 500')
+  })
+
+  it('seat token hết hạn (HTTP 401) tự OAuth Refresh trước, còn quota thì giữ seat và báo seatReady', async () => {
+    const readyEvents: any[] = []
+    setWorkspaceSeatReadyListener((ev) => {
+      readyEvents.push(ev)
+    })
+    world.accounts = [
+      account('owner'),
+      account('old', { tokens: { accessToken: 'old', refreshToken: 'rt-old' } }),
+      account('new1')
+    ]
+    world.quota = {
+      old: { limitReached: false, checkedAt: '', error: 'Token hết hạn hoặc không hợp lệ (HTTP 401)' },
+      'refreshed-rt-old': usage(12)
+    }
+
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.refreshCalls).toEqual(['rt-old'])
+    expect(world.loginCalls).toEqual([])
+    expect(world.kicked).toEqual([])
+    expect(readyEvents).toEqual([{ email: 'old@x.com', workspaceId: 'ws', tokenHealed: true }])
+  })
+
+  it('seat token hết hạn (HTTP 401) không cần bật Auto-Heal: refresh lỗi thì tự đăng nhập lại bằng Playwright và báo seatReady', async () => {
+    const readyEvents: any[] = []
+    setWorkspaceSeatReadyListener((ev) => {
+      readyEvents.push(ev)
+    })
+    world.accounts = [
+      account('owner'),
+      account('old', { tokens: { accessToken: 'old', refreshToken: 'rt-dead' } }),
+      account('new1')
+    ]
+    world.refreshError = 'HTTP 401: invalid_grant'
+    world.quota = {
+      old: { limitReached: false, checkedAt: '', error: 'Token hết hạn hoặc không hợp lệ (HTTP 401)' },
+      'new-old@x.com': usage(5)
+    }
+
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.refreshCalls).toEqual(['rt-dead'])
+    expect(world.loginCalls).toEqual(['old@x.com'])
+    expect(world.kicked).toEqual([])
+    expect(world.alerts).toEqual([])
+    expect(readyEvents).toEqual([{ email: 'old@x.com', workspaceId: 'ws', tokenHealed: true }])
+  })
+
+  it('seat token 401 sau khi tự đăng nhập lại phát hiện hết quota thật thì vẫn kick và đổi seat', async () => {
+    world.quota = {
+      old: { limitReached: false, checkedAt: '', error: 'HTTP 401' },
+      'new-old@x.com': usage(99)
+    }
+
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.loginCalls).toEqual(['old@x.com', 'new1@x.com'])
+    expect(world.kicked).toEqual(['old@x.com'])
+    expect(world.invited).toEqual(['new1@x.com'])
+  })
+
+  it('seat token 401 tự đăng nhập lại thất bại thì cảnh báo, giữ nguyên seat và tạm nghỉ cooldown ở chu kỳ kế tiếp', async () => {
+    world.quota = { old: { limitReached: false, checkedAt: '', error: 'HTTP 401' } }
+    world.loginError = 'Sai mật khẩu'
+
+    await runWorkspaceAutoRotateOnce(options)
+    await runWorkspaceAutoRotateOnce(options)
+    expect(world.loginCalls).toEqual(['old@x.com'])
+    expect(world.kicked).toEqual([])
+    expect(world.alerts.join()).toContain('Sai mật khẩu')
   })
 
   it('hai chu kỳ không chạy chồng nhau', async () => {

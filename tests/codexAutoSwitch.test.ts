@@ -432,4 +432,137 @@ describe('CodexAutoSwitchMonitor', () => {
     expect(merged.Path).toContain('C:\\Windows\\System32')
     expect(merged.Path).toContain('C:\\Program Files\\Paseo\\resources\\bin')
   })
+
+  it('refreshes expired Seat OAuth token inline and reloads Codex without switching to Owner', async () => {
+    const owner = makeAcc('owner@example.com', { id: 'owner-id' })
+    const seat = makeAcc('seat@example.com', {
+      tokens: { accessToken: 'dead-tok', refreshToken: 'rt-ok', expiresIn: 864000, lastRefresh: '' }
+    })
+    const autoSwitch = vi.fn()
+    const useAccount = vi.fn(async () => ({ success: true }))
+    const restartCodex = vi.fn(async () => ({ restarted: 1, resumed: 1 }))
+
+    const monitor = new CodexAutoSwitchMonitor({
+      getSettings: async (): Promise<AppSettings> => ({
+        ...DEFAULT_SETTINGS,
+        autoSwitchCodexEnabled: true,
+        autoSwitchCodexThresholdPercent: 95
+      }),
+      getCurrentEmail: () => 'seat@example.com',
+      listAccounts: async () => [owner, seat],
+      upsertAccount: async () => {},
+      fetchQuota: async (token) =>
+        token === 'dead-tok'
+          ? { limitReached: false, checkedAt: '', error: 'Token hết hạn hoặc không hợp lệ (HTTP 401)' }
+          : { limitReached: false, primary: { usedPercent: 10 }, planType: 'team', checkedAt: '' },
+      refreshToken: async () => ({
+        tokens: { access_token: 'fresh-tok', refresh_token: 'rt-new', expires_in: 864000 }
+      }),
+      useAccount,
+      restartCodex,
+      autoSwitch: autoSwitch as any,
+      getOwnerAccountId: () => 'owner-id'
+    })
+
+    const res = await monitor.checkOnce()
+    expect(res.switched).toBe(true)
+    expect(res.toEmail).toBe('seat@example.com')
+    expect(seat.tokens?.accessToken).toBe('fresh-tok')
+    expect(useAccount).toHaveBeenCalledTimes(1)
+    expect(restartCodex).toHaveBeenCalledWith({ resumePaseo: true })
+    expect(autoSwitch).not.toHaveBeenCalled()
+  })
+
+  it('when Workspace Auto-Rotate is OFF and Seat returns 401, switches temporarily to Owner, relogins Seat, and returns to healed Seat', async () => {
+    const owner = makeAcc('owner@example.com', { id: 'owner-id' })
+    const seat = makeAcc('seat@example.com', {
+      credential: { password: 'pw', totpSecret: 'SECRET' },
+      tokens: { accessToken: 'dead-tok', refreshToken: 'rt-dead', expiresIn: 864000, lastRefresh: '' }
+    })
+    let currentEmail = 'seat@example.com'
+    const used: string[] = []
+
+    const reloginAccount = vi.fn(async () => ({
+      success: true,
+      tokens: { access_token: 'relogged-tok', refresh_token: 'rt-fresh', expires_in: 864000 },
+      planType: 'team'
+    }))
+
+    const monitor = new CodexAutoSwitchMonitor({
+      getSettings: async (): Promise<AppSettings> => ({
+        ...DEFAULT_SETTINGS,
+        autoSwitchCodexEnabled: true,
+        autoSwitchCodexThresholdPercent: 95
+      }),
+      getCurrentEmail: () => currentEmail,
+      listAccounts: async () => [owner, seat],
+      upsertAccount: async () => {},
+      fetchQuota: async (token) =>
+        token === 'dead-tok'
+          ? { limitReached: false, checkedAt: '', error: 'Token hết hạn hoặc không hợp lệ (HTTP 401)' }
+          : { limitReached: false, primary: { usedPercent: 0 }, planType: 'team', checkedAt: '' },
+      refreshToken: async () => ({ error: 'HTTP 401: invalid_grant' }),
+      reloginAccount,
+      autoSwitch: async () => {
+        currentEmail = 'owner@example.com'
+        return {
+          success: true,
+          switched: true,
+          fromEmail: 'seat@example.com',
+          toEmail: 'owner@example.com',
+          message: 'Fallback to owner'
+        }
+      },
+      useAccount: async (acc) => {
+        currentEmail = acc.email
+        used.push(`${acc.email}:${acc.tokens?.accessToken}`)
+        return { success: true }
+      },
+      restartCodex: async () => ({ restarted: 1, resumed: 1 }),
+      getOwnerAccountId: () => 'owner-id',
+      isWorkspaceMonitorRunning: () => false
+    })
+
+    const res = await monitor.checkOnce()
+    expect(res.toEmail).toBe('owner@example.com')
+
+    // Chờ background relogin hoàn tất và tự chuyển ngược về Seat
+    await new Promise((r) => setTimeout(r, 40))
+    expect(reloginAccount).toHaveBeenCalledTimes(1)
+    expect(currentEmail).toBe('seat@example.com')
+    expect(used).toEqual(['seat@example.com:relogged-tok'])
+  })
+
+  it('handleSeatReady with tokenHealed=true reloads auth.json even if Codex is still on the same Seat email', async () => {
+    const seat = makeAcc('seat@example.com', {
+      tokens: { accessToken: 'brand-new-tok', refreshToken: 'r', expiresIn: 864000, lastRefresh: '' }
+    })
+    const useAccount = vi.fn(async () => ({ success: true }))
+    const restartCodex = vi.fn(async () => ({ restarted: 1, resumed: 1 }))
+
+    const monitor = new CodexAutoSwitchMonitor({
+      getSettings: async (): Promise<AppSettings> => ({
+        ...DEFAULT_SETTINGS,
+        autoSwitchCodexEnabled: true,
+        autoSwitchCodexThresholdPercent: 95
+      }),
+      getCurrentEmail: () => 'seat@example.com',
+      listAccounts: async () => [seat],
+      upsertAccount: async () => {},
+      fetchQuota: async () => ({
+        limitReached: false,
+        primary: { usedPercent: 0 },
+        planType: 'team',
+        checkedAt: ''
+      }),
+      useAccount,
+      restartCodex
+    })
+
+    const res = await monitor.handleSeatReady('seat@example.com', { tokenHealed: true })
+    expect(res.switched).toBe(true)
+    expect(useAccount).toHaveBeenCalledTimes(1)
+    expect(restartCodex).toHaveBeenCalledWith({ resumePaseo: true })
+    expect(res.message).toContain('nạp lại token mới cho Codex CLI')
+  })
 })

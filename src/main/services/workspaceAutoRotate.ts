@@ -8,6 +8,7 @@ import { runWorkspaceJoinFlow } from '../automation/workspaceJoinFlow'
 import { fetchInviteLink } from './emailOtpClient'
 import { runLoginFlow } from '../automation/loginFlow'
 import { callbackServer } from '../oauth/callbackServer'
+import { decodeJwt, refreshOAuthToken } from '../oauth/client'
 import { fetchAccountQuota, isQuotaExhausted, getMaxQuotaUsedPercent } from './quotaClient'
 import {
   getWorkspaceOverview,
@@ -118,6 +119,19 @@ export interface WorkspaceSeatReadyEvent {
   email: string
   workspaceId: string
   kickedEmail?: string
+  tokenHealed?: boolean
+}
+
+const SEAT_RELOGIN_COOLDOWN_MS = 30 * 60 * 1000
+const seatReloginCooldowns = new Map<string, number>()
+
+export function clearSeatReloginCooldowns(): void {
+  seatReloginCooldowns.clear()
+}
+
+export function isAuthQuotaError(error?: string): boolean {
+  if (!error) return false
+  return /(?:HTTP\s*)?(401|403)\b|token hết hạn|invalidated oauth token/i.test(error)
 }
 
 let externalBroadcaster: ((ev: WorkspaceProgressEvent) => void) | null = null
@@ -819,28 +833,230 @@ async function runRotateCycle(
   )
   const proxyReported = new Set((options.proxyQuotaEmails || []).map((e) => e.toLowerCase()))
 
+  // Tự phục hồi token Seat khi gặp 401/403 (không cần bật Auto-Heal):
+  // Lớp 1: OAuth Refresh nhanh (~1s) -> Lớp 2: Playwright tự đăng nhập lại bằng email|pass|2FA.
+  const healSeatToken = async (
+    vaultAcc: Account,
+    reason: string
+  ): Promise<{ healed: boolean; quota?: Awaited<ReturnType<typeof fetchAccountQuota>>; error?: string }> => {
+    const emailLower = vaultAcc.email.toLowerCase()
+    let refreshErr = ''
+
+    // Lớp 1: Thử OAuth Refresh nhanh nếu có refresh_token
+    if (vaultAcc.tokens?.refreshToken && !vaultAcc.tokens.webOnly) {
+      emit(`Token Seat ${vaultAcc.email} lỗi (${reason}) → đang thử OAuth Refresh...`, 'info', vaultAcc.email)
+      try {
+        const refRes = await refreshOAuthToken(vaultAcc.tokens.refreshToken)
+        if (refRes.tokens?.access_token) {
+          const now = new Date().toISOString()
+          const jwtInfo = decodeJwt(refRes.tokens.access_token)
+          vaultAcc.tokens = {
+            accessToken: refRes.tokens.access_token,
+            refreshToken: refRes.tokens.refresh_token || vaultAcc.tokens.refreshToken,
+            idToken: refRes.tokens.id_token || vaultAcc.tokens.idToken,
+            expiresIn: refRes.tokens.expires_in || vaultAcc.tokens.expiresIn || 864000,
+            expiresAt:
+              typeof jwtInfo.exp === 'number' && Number.isFinite(jwtInfo.exp)
+                ? new Date(jwtInfo.exp * 1000).toISOString()
+                : undefined,
+            lastRefresh: now
+          }
+          if (jwtInfo.accountId) vaultAcc.chatgptAccountId = jwtInfo.accountId
+          if (jwtInfo.planType) vaultAcc.planType = jwtInfo.planType
+          vaultAcc.status = 'ok'
+          vaultAcc.lastError = undefined
+          vaultAcc.updatedAt = now
+          await vault.upsert(vaultAcc)
+
+          const freshQuota = await fetchAccountQuota(vaultAcc.tokens.accessToken, workspaceId)
+          if (!isAuthQuotaError(freshQuota.error)) {
+            seatReloginCooldowns.delete(emailLower)
+            emit(`Đã làm mới OAuth Token thành công cho Seat ${vaultAcc.email}!`, 'success', vaultAcc.email)
+            return { healed: true, quota: freshQuota }
+          }
+          refreshErr = freshQuota.error || 'token sau refresh vẫn bị 401'
+        } else {
+          refreshErr = refRes.error || 'OAuth Refresh không trả token'
+        }
+      } catch (err: any) {
+        refreshErr = err?.message || String(err)
+      }
+    }
+
+    if (rotateCancelled) {
+      return { healed: false, error: 'đã dừng theo yêu cầu người dùng' }
+    }
+
+    // Lớp 2: Playwright tự đăng nhập lại
+    const cooldownUntil = seatReloginCooldowns.get(emailLower) || 0
+    if (cooldownUntil > Date.now()) {
+      const remainMin = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 60000))
+      return { healed: false, error: `đang tạm nghỉ sau lần đăng nhập lỗi (còn ~${remainMin} phút)` }
+    }
+
+    if (!vaultAcc.credential?.password) {
+      return {
+        healed: false,
+        error: refreshErr
+          ? `${refreshErr} và chưa lưu mật khẩu trong Vault để tự đăng nhập lại`
+          : 'chưa lưu mật khẩu trong Vault để tự đăng nhập lại'
+      }
+    }
+
+    emit(
+      refreshErr
+        ? `OAuth Refresh Seat ${vaultAcc.email} thất bại (${refreshErr}) → tự mở trình duyệt đăng nhập lại...`
+        : `Token Seat ${vaultAcc.email} hết hạn (${reason}) → tự mở trình duyệt đăng nhập lại...`,
+      'info',
+      vaultAcc.email
+    )
+
+    let loginSession: any
+    let loginError = ''
+    try {
+      await callbackServer.start()
+      loginSession = await BrowserPool.createSession({ headless: !options.headed, channel })
+      const loginRes = await runLoginFlow(
+        loginSession.page,
+        vaultAcc.email,
+        vaultAcc.credential.password,
+        vaultAcc.credential.totpSecret,
+        (step) => emit(`[Tự đăng nhập lại Seat] ${step}`, 'info', vaultAcc.email)
+      )
+      if (loginRes.success && loginRes.tokens) {
+        if (loginRes.webOnly) {
+          loginError = 'dính phone verify, chỉ lấy được session web'
+        } else {
+          const now = new Date().toISOString()
+          const jwtInfo = decodeJwt(loginRes.tokens.access_token)
+          vaultAcc.tokens = {
+            accessToken: loginRes.tokens.access_token,
+            refreshToken: loginRes.tokens.refresh_token,
+            idToken: loginRes.tokens.id_token,
+            expiresIn: loginRes.tokens.expires_in || 864000,
+            expiresAt:
+              typeof jwtInfo.exp === 'number' && Number.isFinite(jwtInfo.exp)
+                ? new Date(jwtInfo.exp * 1000).toISOString()
+                : undefined,
+            lastRefresh: now
+          }
+          vaultAcc.chatgptAccountId = loginRes.accountId || workspaceId
+          vaultAcc.planType = loginRes.planType || 'team'
+          vaultAcc.status = 'ok'
+          vaultAcc.lastError = undefined
+          vaultAcc.updatedAt = now
+          await vault.upsert(vaultAcc)
+          seatReloginCooldowns.delete(emailLower)
+          emit(`Đã tự đăng nhập lại và cập nhật token mới cho Seat ${vaultAcc.email}!`, 'success', vaultAcc.email)
+          const freshQuota = await fetchAccountQuota(vaultAcc.tokens.accessToken, workspaceId)
+          return { healed: true, quota: freshQuota }
+        }
+      } else {
+        loginError = loginRes.error || 'đăng nhập không trả token'
+      }
+    } catch (err: any) {
+      loginError = err?.message || String(err)
+    } finally {
+      if (loginSession) {
+        await BrowserPool.safeClose(loginSession.browser, loginSession.context)
+      }
+    }
+
+    seatReloginCooldowns.set(emailLower, Date.now() + SEAT_RELOGIN_COOLDOWN_MS)
+    return { healed: false, error: loginError }
+  }
+
   let checkedMembers = 0
   const exhaustedMembers: Array<{ id: string; email: string; reason: string }> = []
 
   for (const member of nonOwnerMembers) {
     if (rotateCancelled) break
     const vaultAcc = vaultByEmail.get(member.email.toLowerCase())
-    if (!vaultAcc?.tokens?.accessToken) {
-      await fail(`Không check được quota cho ${member.email}: chưa lưu token trong Vault`, member.email)
+    if (!vaultAcc) {
+      await fail(`Không check được quota cho ${member.email}: chưa lưu tài khoản trong Vault`, member.email)
       continue
     }
 
+    let tokenHealed = false
+    let quota: Awaited<ReturnType<typeof fetchAccountQuota>> | undefined
+
+    if (!vaultAcc.tokens?.accessToken || vaultAcc.tokens.webOnly) {
+      if (vaultAcc.credential?.password) {
+        const heal = await healSeatToken(vaultAcc, 'chưa có OAuth token hợp lệ')
+        if (!heal.healed || !vaultAcc.tokens?.accessToken) {
+          await fail(
+            `Không check được quota cho ${member.email}: chưa lưu token trong Vault • Tự đăng nhập lại thất bại: ${heal.error || 'không rõ lý do'}`,
+            member.email
+          )
+          continue
+        }
+        tokenHealed = true
+        quota = heal.quota
+      } else {
+        await fail(`Không check được quota cho ${member.email}: chưa lưu token trong Vault`, member.email)
+        continue
+      }
+    }
+
     checkedMembers++
-    emit(`Đang check quota thành viên ${member.email}...`, 'info', member.email)
-    const quota = await fetchAccountQuota(vaultAcc.tokens.accessToken, workspaceId)
+    if (!quota) {
+      emit(`Đang check quota thành viên ${member.email}...`, 'info', member.email)
+      quota = await fetchAccountQuota(vaultAcc.tokens.accessToken, workspaceId)
+    }
+
+    if (quota.error && isAuthQuotaError(quota.error)) {
+      const heal = await healSeatToken(vaultAcc, quota.error)
+      if (heal.healed && heal.quota) {
+        tokenHealed = true
+        quota = heal.quota
+      } else {
+        vaultAcc.quota = quota
+        vaultAcc.status = 'expired'
+        vaultAcc.lastError = quota.error
+        vaultAcc.updatedAt = new Date().toISOString()
+        await vault.upsert(vaultAcc)
+        await fail(
+          `Không check được quota cho ${member.email}: ${quota.error} • Tự đăng nhập lại thất bại: ${heal.error || 'không rõ lý do'}`,
+          member.email
+        )
+        continue
+      }
+    }
+
     vaultAcc.quota = quota
     if (quota.planType) vaultAcc.planType = quota.planType
+    if (!quota.error) {
+      vaultAcc.status = 'ok'
+      vaultAcc.lastError = undefined
+    }
     vaultAcc.updatedAt = new Date().toISOString()
     await vault.upsert(vaultAcc)
 
     if (quota.error) {
       await fail(`Không check được quota cho ${member.email}: ${quota.error}`, member.email)
       continue
+    }
+
+    if (tokenHealed && (autoSyncNineRouter || autoSyncCliProxyApi)) {
+      const dummyRecord: WorkspaceSwapRecord = {
+        kickedEmail: '',
+        kickedReason: '',
+        replacementEmail: vaultAcc.email,
+        kicked: false,
+        invited: false,
+        joined: true,
+        reloggedIn: true
+      }
+      await syncSwappedSeatToLocalProxies({
+        replacement: vaultAcc,
+        record: dummyRecord,
+        detectedNineRouter,
+        detectedCliProxy,
+        autoSyncNineRouter,
+        autoSyncCliProxyApi,
+        removeKickedFromProxies: false,
+        emit
+      }).catch(() => {})
     }
 
     const maxUsed = getMaxQuotaUsedPercent(quota)
@@ -858,6 +1074,17 @@ async function runRotateCycle(
         ? `${autoSyncCliProxyApi ? 'CPA' : 'Codex'} báo hết quota nhưng quota thật chưa tới ngưỡng, không đổi`
         : 'vẫn còn quota'
       emit(`${member.email} ${note} (đã dùng ${maxUsed >= 0 ? maxUsed : 0}%)`, 'info', member.email)
+      if (tokenHealed && seatReadyListener && vaultAcc.tokens?.accessToken && !vaultAcc.tokens.webOnly) {
+        await Promise.resolve(
+          seatReadyListener({
+            email: vaultAcc.email,
+            workspaceId,
+            tokenHealed: true
+          })
+        ).catch((err) => {
+          console.warn('[WorkspaceRotate] seatReadyListener error after token heal:', err?.message || err)
+        })
+      }
     }
   }
 
@@ -1060,6 +1287,10 @@ export class WorkspaceAutoRotateMonitor {
 
   public getOwnerAccountId(): string | undefined {
     return this.activeOptions?.ownerAccountId || this.status.ownerAccountId
+  }
+
+  public isRunning(): boolean {
+    return this.status.running
   }
 
   public getStatus(): WorkspaceMonitorStatus & {
